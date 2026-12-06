@@ -1,7 +1,7 @@
 #nullable enable
 using System.Globalization;
+using System.Text;
 using BazaarPlusPlus.Mobile.Previews;
-using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using Il2CppTheBazaar.UI;
 using Il2CppTheBazaar.UI.Tooltips;
 using UnityEngine;
@@ -17,24 +17,24 @@ namespace BazaarPlusPlus.Android.Patches;
 /// card and the item board below it is fitted to a narrow strip, anchored hard to the left. With the
 /// column on the right that reads fine; mirrored to the left, the art and the board are the first
 /// things the screen border cuts, and the board stays small while the portrait keeps its height.
-/// So while the column is docked left: the portrait of the raised encounter is scaled back, the item
-/// board is grown until it fills the column, and both are pushed back inside the left border by the
-/// overhang that was measured, not by a guessed constant.
+/// So while the column is drawn on the left: the portrait of the raised encounter is scaled back, the
+/// item board is grown until it fills the column, and both are pushed back inside the left border by
+/// the overhang that was measured, not by a guessed constant.
 /// </remarks>
 internal static class MonsterDetailLayout
 {
     private const float ScanInterval = 1f / 6f;
     private const float SafeMarginFraction = 0.008f;
-    private const float ShiftCapFraction = 0.10f;
+    private const float MaxShiftFraction = 0.30f;
     private const float MinUsefulPixels = 1f;
     private const int MaxFixups = 10;
+    private const int MaxTreeNodes = 24;
 
     private sealed class Tracked
     {
         public RectTransform Node = null!;
         public Vector3 ScaleHome;
         public Vector3 PositionHome;
-        public bool Known;
         public float Offset;
         public int Fixups;
     }
@@ -42,9 +42,9 @@ internal static class MonsterDetailLayout
     private static readonly Dictionary<IntPtr, Tracked> Boards = new();
     private static readonly Dictionary<IntPtr, Tracked> Portraits = new();
     private static readonly HashSet<IntPtr> Dumped = new();
+    private static readonly HashSet<IntPtr> Trees = new();
     private static readonly HashSet<string> Stages = new();
 
-    private static Il2CppStructArray<Vector3>? _corners;
     private static float _nextScan;
     private static int _errorReports;
 
@@ -60,23 +60,20 @@ internal static class MonsterDetailLayout
                 return;
             _nextScan = now + ScanInterval;
 
-            var controller = Il2CppTheBazaar.Data.TooltipParentComponent?.CardTooltipController;
-            var board = controller?._monsterBoardTooltip;
-            if (controller == null || board == null || !board.gameObject.activeInHierarchy)
-            {
-                RestoreAll();
-                return;
-            }
-            // The native right column already reads correctly: nothing to rebalance there.
-            if (!TooltipPositionPatch.AnyDockedLeft())
+            if (!FindDockedLeft(out var controller, out var column))
             {
                 RestoreAll();
                 return;
             }
 
-            ApplyBoard(controller, board);
-            // The portrait only belongs to the raised card: once the lock is released the preview
-            // the game animates must go back to its own size, even though the column stays left.
+            // The board and the portrait are discovered separately and applied separately: a missing
+            // board must not stop the portrait from shrinking, and vice versa.
+            var board = controller._monsterBoardTooltip;
+            if (board != null && board.gameObject.activeInHierarchy)
+                ApplyBoard(board, column);
+            else
+                Restore(Boards);
+
             if (Locked(controller))
                 ApplyPortrait(controller);
             else
@@ -104,11 +101,8 @@ internal static class MonsterDetailLayout
             {
                 if (state.Node == null)
                     continue;
-                if (state.Known)
-                {
-                    state.Node.localScale = state.ScaleHome;
-                    state.Node.localPosition = state.PositionHome;
-                }
+                state.Node.localScale = state.ScaleHome;
+                state.Node.localPosition = state.PositionHome;
                 state.Offset = 0;
                 state.Fixups = 0;
             }
@@ -120,7 +114,82 @@ internal static class MonsterDetailLayout
         tracked.Clear();
     }
 
-    private static void ApplyBoard(CardTooltipController controller, MonsterBoardTooltip board)
+    /// <summary>
+    /// Finds the open detail column while it is drawn on the left half of the screen, and the
+    /// controller that owns it.
+    /// </summary>
+    /// <remarks>
+    /// The dock's own bookkeeping is deliberately not consulted: what matters here is where the column
+    /// actually is this frame, because the game re-places the tooltip on a long press.
+    /// </remarks>
+    private static bool FindDockedLeft(out CardTooltipController controller, out Rect column)
+    {
+        controller = null!;
+        column = default;
+        var screenWidth = (float)Screen.width;
+        foreach (var candidate in Controllers())
+        {
+            try
+            {
+                var rect = candidate != null ? candidate.rectTransform : null;
+                if (rect == null || !rect.gameObject.activeInHierarchy)
+                    continue;
+                var canvas = TooltipPositionPatch.CanvasOf(rect.transform);
+                if (!TooltipPositionPatch.TryScreenRect(rect, canvas, out var bounds))
+                    continue;
+                // A column fills a side of the screen; a tooltip anchored on the board does not.
+                if (bounds.width < screenWidth * 0.2f || bounds.width > screenWidth * 0.99f)
+                    continue;
+                if (bounds.center.x >= screenWidth * 0.5f)
+                    continue;
+                controller = candidate!;
+                column = bounds;
+                return true;
+            }
+            catch (System.Exception)
+            {
+                // A controller torn down between frames is simply not the open one.
+            }
+        }
+        return false;
+    }
+
+    private static List<CardTooltipController> Controllers()
+    {
+        var list = new List<CardTooltipController>(4);
+        try
+        {
+            var host = Il2CppTheBazaar.Data.TooltipParentComponent;
+            if (host != null)
+            {
+                if (host.CardTooltipController != null)
+                    list.Add(host.CardTooltipController);
+                if (host.SecondaryCardTooltipController != null)
+                    list.Add(host.SecondaryCardTooltipController);
+            }
+        }
+        catch (System.Exception)
+        {
+            // The host is not up yet; the scene scan below still covers the open controller.
+        }
+        try
+        {
+            var all = UnityEngine.Object.FindObjectsByType<CardTooltipController>(
+                FindObjectsInactive.Exclude,
+                FindObjectsSortMode.None
+            );
+            foreach (var candidate in all)
+                if (candidate != null && !list.Contains(candidate))
+                    list.Add(candidate);
+        }
+        catch (System.Exception)
+        {
+            // Older runtimes without FindObjectsByType keep the host-only list.
+        }
+        return list;
+    }
+
+    private static void ApplyBoard(MonsterBoardTooltip board, Rect column)
     {
         var node = board.transform.TryCast<RectTransform>();
         if (node == null)
@@ -128,34 +197,38 @@ internal static class MonsterDetailLayout
             Probe("monster_no_board_rect");
             return;
         }
-        var viewport = controller._mobileSecondaryTooltipScrollRect?.viewport;
-        var viewportWidth = viewport != null ? viewport.rect.width : 0f;
-        var state = Track(Boards, node);
-
-        // The board is grown to fill the column it sits in; a board the game already fitted stays as
-        // it is, so this can only ever add room for the item cards.
-        var grow = MonsterDetailMetrics.BoardGrow(node.rect.width, viewportWidth);
-        node.localScale = state.ScaleHome * grow;
-
-        var canvas = CanvasOf(node);
-        if (!ScreenRect(node, canvas, out var boardRect) || viewport == null
-            || !ScreenRect(viewport, canvas, out var viewportRect))
+        var canvas = TooltipPositionPatch.CanvasOf(node.transform);
+        if (!TooltipPositionPatch.TryScreenRect(node, canvas, out var boardRect))
         {
             Probe("monster_no_board_measure");
             return;
         }
-        // Only the graphics this board actually draws decide the overhang: the carpet carries the
-        // item sockets, and the health number sits beside it.
+
+        var state = Track(Boards, node);
+        // Grown against the column as measured on screen, so the ratio holds whatever local units the
+        // board's parent happens to use. A board the game already fitted comes back as 1 and stays.
+        var grow = MonsterDetailMetrics.BoardGrow(boardRect.width, column.width);
+        node.localScale = state.ScaleHome * grow;
+
+        // Scaling changes the board's own footprint, so measure again before deciding the overhang.
+        if (grow > 1.0001f && !TooltipPositionPatch.TryScreenRect(node, canvas, out boardRect))
+        {
+            Probe("monster_no_board_measure");
+            return;
+        }
+
         var minX = boardRect.xMin;
         var maxX = boardRect.xMax;
+        // Only the graphics this board actually draws decide the overhang: the carpet carries the
+        // item sockets, and the health number sits beside it.
         var carpet = board._carpetImage;
-        if (carpet != null && ScreenRect(carpet.rectTransform, canvas, out var carpetRect))
+        if (carpet != null && TooltipPositionPatch.TryScreenRect(carpet.rectTransform, canvas, out var carpetRect))
         {
             minX = Mathf.Min(minX, carpetRect.xMin);
             maxX = Mathf.Max(maxX, carpetRect.xMax);
         }
         var health = board._healthText;
-        if (health != null && ScreenRect(health.rectTransform, canvas, out var healthRect))
+        if (health != null && TooltipPositionPatch.TryScreenRect(health.rectTransform, canvas, out var healthRect))
         {
             minX = Mathf.Min(minX, healthRect.xMin);
             maxX = Mathf.Max(maxX, healthRect.xMax);
@@ -170,7 +243,7 @@ internal static class MonsterDetailLayout
         );
         // The shift is capped against the column: one stray graphic hanging far outside the board
         // must not drag the whole board across the panel.
-        var cap = Mathf.Max(0f, (float)viewportRect.width * MonsterDetailMetrics.MaxShiftFraction);
+        var cap = Mathf.Max(0f, column.width * MaxShiftFraction);
         var wanted = Mathf.Min(needed, cap);
         if (wanted > state.Offset + MinUsefulPixels && state.Fixups < MaxFixups)
         {
@@ -188,8 +261,8 @@ internal static class MonsterDetailLayout
                         + grow.ToString("0.###", CultureInfo.InvariantCulture)
                         + " board="
                         + Describe(boardRect)
-                        + " viewport="
-                        + Describe(viewportRect)
+                        + " column="
+                        + Describe(column)
                         + " shift="
                         + state.Offset.ToString("0.#", CultureInfo.InvariantCulture)
                         + " canvas="
@@ -207,9 +280,6 @@ internal static class MonsterDetailLayout
     /// </summary>
     private static void ApplyPortrait(CardTooltipController controller)
     {
-        if (!Locked(controller))
-            return;
-
         CardPreviewEncounter[]? previews;
         try
         {
@@ -221,14 +291,17 @@ internal static class MonsterDetailLayout
         catch (System.Exception)
         {
             Probe("monster_no_preview_api");
+            DumpTree(controller);
             return;
         }
         if (previews == null || previews.Length == 0)
         {
             Probe("monster_no_preview");
+            DumpTree(controller);
             return;
         }
 
+        var applied = false;
         foreach (var preview in previews)
         {
             if (preview == null || preview._portraitImage == null)
@@ -238,6 +311,7 @@ internal static class MonsterDetailLayout
                 continue;
             var state = Track(Portraits, node);
             node.localScale = state.ScaleHome * MonsterDetailMetrics.PortraitScale;
+            applied = true;
             if (Dumped.Add(node.Pointer))
             {
                 AndroidPatchHost.ReportProbeError(
@@ -255,6 +329,53 @@ internal static class MonsterDetailLayout
                 );
             }
         }
+        if (!applied)
+        {
+            Probe("monster_no_preview");
+            DumpTree(controller);
+        }
+    }
+
+    /// <summary>
+    /// Lists the large nodes of the open column once per column. This is what says where the portrait
+    /// and the board really live when the names above do not match this build.
+    /// </summary>
+    private static void DumpTree(CardTooltipController controller)
+    {
+        try
+        {
+            var root = controller.rectTransform;
+            if (root == null || !Trees.Add(root.Pointer))
+                return;
+            var canvas = TooltipPositionPatch.CanvasOf(root.transform);
+            var text = new StringBuilder("monster_tree root=").Append(root.name);
+            var count = 0;
+            foreach (var node in root.GetComponentsInChildren<RectTransform>(true))
+            {
+                if (node == null || !node.gameObject.activeInHierarchy)
+                    continue;
+                if (!TooltipPositionPatch.TryScreenRect(node, canvas, out var rect))
+                    continue;
+                if (rect.width < Screen.width * 0.08f)
+                    continue;
+                text.Append("\n ")
+                    .Append(Path(node))
+                    .Append(' ')
+                    .Append(Describe(rect))
+                    .Append(" s=")
+                    .Append(node.localScale.x.ToString("0.##", CultureInfo.InvariantCulture));
+                if (++count >= MaxTreeNodes)
+                    break;
+            }
+            AndroidPatchHost.ReportProbeError(
+                "monster_tree",
+                new System.InvalidOperationException(text.ToString())
+            );
+        }
+        catch (System.Exception)
+        {
+            // A dump that fails is not worth reporting over the layout itself.
+        }
     }
 
     private static Tracked Track(Dictionary<IntPtr, Tracked> tracked, RectTransform node)
@@ -266,7 +387,6 @@ internal static class MonsterDetailLayout
                 Node = node,
                 ScaleHome = node.localScale,
                 PositionHome = node.localPosition,
-                Known = true,
             };
             tracked[node.Pointer] = state;
         }
@@ -301,49 +421,16 @@ internal static class MonsterDetailLayout
         }
     }
 
-    private static Canvas? CanvasOf(RectTransform node)
-    {
-        try
-        {
-            var canvas = node.GetComponentInParent<Canvas>();
-            return canvas;
-        }
-        catch (System.Exception)
-        {
-            return null;
-        }
-    }
-
-    private static bool ScreenRect(RectTransform rect, Canvas? canvas, out Rect result)
-    {
-        result = default;
-        try
-        {
-            var corners = _corners ??= new Il2CppStructArray<Vector3>(4L);
-            rect.GetWorldCorners(corners);
-            var camera =
-                canvas == null || canvas.renderMode == RenderMode.ScreenSpaceOverlay
-                    ? null
-                    : canvas.worldCamera;
-            var bottomLeft = RectTransformUtility.WorldToScreenPoint(camera, corners[0]);
-            var topRight = RectTransformUtility.WorldToScreenPoint(camera, corners[2]);
-            result = Rect.MinMaxRect(
-                bottomLeft.x,
-                bottomLeft.y,
-                topRight.x,
-                topRight.y
-            );
-            return result.width > 0.5f && result.height > 0.5f;
-        }
-        catch (System.Exception)
-        {
-            return false;
-        }
-    }
-
     private static string Describe(Rect rect) =>
-        "(" + rect.xMin.ToString("0", CultureInfo.InvariantCulture) + "," + rect.yMin.ToString("0", CultureInfo.InvariantCulture) + " "
-        + rect.width.ToString("0", CultureInfo.InvariantCulture) + "x" + rect.height.ToString("0", CultureInfo.InvariantCulture) + ")";
+        "("
+        + rect.xMin.ToString("0", CultureInfo.InvariantCulture)
+        + ","
+        + rect.yMin.ToString("0", CultureInfo.InvariantCulture)
+        + " "
+        + rect.width.ToString("0", CultureInfo.InvariantCulture)
+        + "x"
+        + rect.height.ToString("0", CultureInfo.InvariantCulture)
+        + ")";
 
     private static string Path(Transform? node)
     {

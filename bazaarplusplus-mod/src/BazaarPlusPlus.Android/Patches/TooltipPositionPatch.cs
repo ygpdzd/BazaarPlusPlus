@@ -244,6 +244,9 @@ internal static class TooltipPositionPatch
             // Runs on its own slower clock, so it does not depend on the dock pass being due: the
             // monster view is rebalanced after both the game's own layout and the column move above.
             MonsterDetailLayout.Tick();
+            // The lock panel (level / enchantment pickers) is placed by the game after the column, so
+            // it needs the same last word to stay out from under it.
+            CardLockVariantDock.Tick();
         }
         catch (System.Exception exception)
         {
@@ -1064,7 +1067,25 @@ internal static class TooltipPositionPatch
             ? null
             : canvas.worldCamera;
 
-    private static bool TryScreenRect(Transform transform, Canvas? canvas, out Rect bounds)
+    /// <summary>The root canvas a node draws on, for pixels-per-unit conversion in other patches.</summary>
+    internal static Canvas? CanvasOf(Transform node)
+    {
+        try
+        {
+            var own = node.GetComponentInParent<Canvas>(true);
+            return own != null ? own.rootCanvas : null;
+        }
+        catch (System.Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The screen rectangle of a transform, in pixels. Shared with the other UI patches so every one
+    /// of them measures the screen the same way (and reuses the same corner buffer).
+    /// </summary>
+    internal static bool TryScreenRect(Transform transform, Canvas? canvas, out Rect bounds)
     {
         bounds = default;
         if (transform == null)

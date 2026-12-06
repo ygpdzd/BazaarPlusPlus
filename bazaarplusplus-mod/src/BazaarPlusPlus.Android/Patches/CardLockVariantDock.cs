@@ -1,0 +1,336 @@
+#nullable enable
+using System.Globalization;
+using BazaarPlusPlus.Mobile.Previews;
+using Il2CppTheBazaar.UI.Tooltips;
+using UnityEngine;
+
+namespace BazaarPlusPlus.Android.Patches;
+
+/// <summary>
+/// Keeps the card lock panel (the level and enchantment pickers) out from under the detail column.
+/// </summary>
+/// <remarks>
+/// A long press raises the card and opens the detail column plus <see cref="CardLockVariantPanel"/>.
+/// The game puts that panel on the left, which is free space while the column is on the right; once
+/// BPP mirrors the column to the left edge the two stack on top of each other and the pickers cannot
+/// be tapped. The panel is moved to the clear side of the column, kept inside the screen border, and
+/// pushed off BPP's own touch icons when it would otherwise cover them.
+/// Every write is absolute from the position the panel had when it opened, and it is restored as soon
+/// as the column is no longer on the left.
+/// </remarks>
+internal static class CardLockVariantDock
+{
+    private const float ScanInterval = 1f / 8f;
+    private const float MinUsefulPixels = 1.5f;
+    private const float MinIconPixels = 6f;
+    private const int MaxIcons = 12;
+    private const int MaxFixups = 3;
+
+    private sealed class Tracked
+    {
+        public RectTransform Node = null!;
+        public Vector3 Home;
+        public Vector2 Offset;
+        public int Fixups;
+    }
+
+    private static readonly Dictionary<IntPtr, Tracked> _tracked = new();
+    private static readonly HashSet<string> _stages = new();
+    private static readonly HashSet<IntPtr> _dumped = new();
+    private static float _nextScan;
+    private static int _errors;
+
+    /// <summary>Called from the tooltip late pass, after the game has placed both the card and the panel.</summary>
+    public static void Tick()
+    {
+        try
+        {
+            var now = Time.unscaledTime;
+            if (now < _nextScan)
+                return;
+            _nextScan = now + ScanInterval;
+
+            var panel = CardLockVariantPanel.Active;
+            var root = panel != null ? panel._panelRoot : null;
+            if (root == null || !root.gameObject.activeInHierarchy)
+            {
+                RestoreAll();
+                return;
+            }
+            if (!ColumnOnLeft(out var columnRect))
+            {
+                RestoreAll();
+                return;
+            }
+            Apply(root, columnRect);
+        }
+        catch (System.Exception exception)
+        {
+            if (System.Threading.Interlocked.Increment(ref _errors) <= 5)
+                AndroidPatchHost.ReportProbeError("lock_variant_layout", exception);
+        }
+    }
+
+    /// <summary>Puts the panel back where the game had it.</summary>
+    public static void RestoreAll()
+    {
+        foreach (var state in _tracked.Values)
+        {
+            try
+            {
+                if (state.Node != null)
+                    state.Node.localPosition = state.Home;
+            }
+            catch (System.Exception)
+            {
+                // The panel went away with its tooltip.
+            }
+        }
+        _tracked.Clear();
+    }
+
+    private static void Apply(RectTransform node, Rect columnRect)
+    {
+        var canvas = TooltipPositionPatch.CanvasOf(node.transform);
+        if (!TooltipPositionPatch.TryScreenRect(node, canvas, out var panelRect))
+        {
+            Probe("lock_variant_no_panel_rect");
+            return;
+        }
+
+        var screenWidth = (double)Screen.width;
+        var screenHeight = (double)Screen.height;
+        var edge = screenWidth * LockVariantMetrics.EdgeInsetFraction;
+        var panel = ToRect(panelRect);
+        var column = ToRect(columnRect);
+
+        var state = Track(node);
+        var (dx, dy) = LockVariantMetrics.Place(
+            panel,
+            column,
+            IconRects(),
+            screenWidth,
+            screenHeight,
+            LockVariantMetrics.Gap,
+            edge
+        );
+
+        var wanted = new Vector2((float)dx, (float)dy);
+        var moved = false;
+        if (wanted.sqrMagnitude >= MinUsefulPixels * MinUsefulPixels)
+        {
+            state.Offset = wanted;
+            state.Fixups = 0;
+            Write(node, state);
+            moved = true;
+        }
+        else if (state.Offset.sqrMagnitude > 0f)
+        {
+            // The column moved away from the panel: put it back rather than holding a stale shift.
+            state.Offset = Vector2.zero;
+            Write(node, state);
+        }
+
+        // Absolute writes are only as good as the units they assume (a scaled parent turns pixels
+        // into fraction of a unit), so the result is measured again and the leftover pushed.
+        if (moved
+            && state.Fixups < MaxFixups
+            && TooltipPositionPatch.TryScreenRect(node, canvas, out var after))
+        {
+            var residual = LockVariantMetrics.ResidualOverlap(
+                ToRect(after),
+                column,
+                LockVariantMetrics.Gap
+            );
+            if (residual > MinUsefulPixels)
+            {
+                state.Fixups++;
+                state.Offset = new Vector2(state.Offset.x + (float)residual, state.Offset.y);
+                Write(node, state);
+            }
+        }
+
+        if (_dumped.Add(node.Pointer))
+        {
+            AndroidPatchHost.ReportProbeError(
+                "lock_variant_dock",
+                new System.InvalidOperationException(
+                    "panel="
+                        + Describe(panelRect)
+                        + " column="
+                        + Describe(columnRect)
+                        + " shift="
+                        + state.Offset.x.ToString("0.#", CultureInfo.InvariantCulture)
+                        + ","
+                        + state.Offset.y.ToString("0.#", CultureInfo.InvariantCulture)
+                        + " icons="
+                        + IconRects().Count.ToString(CultureInfo.InvariantCulture)
+                        + " path="
+                        + Path(node)
+                )
+            );
+        }
+    }
+
+    private static void Write(RectTransform node, Tracked state)
+    {
+        var parent = node.parent;
+        var scale = parent != null ? parent.lossyScale : Vector3.one;
+        var sx = Mathf.Abs(scale.x) > 1e-5f ? scale.x : 1f;
+        var sy = Mathf.Abs(scale.y) > 1e-5f ? scale.y : 1f;
+        node.localPosition = state.Home + new Vector3(state.Offset.x / sx, state.Offset.y / sy, 0f);
+    }
+
+    private static Tracked Track(RectTransform node)
+    {
+        if (!_tracked.TryGetValue(node.Pointer, out var state))
+        {
+            state = new Tracked { Node = node, Home = node.localPosition };
+            _tracked[node.Pointer] = state;
+        }
+        return state;
+    }
+
+    /// <summary>
+    /// True while a detail column is drawn on the left half of the screen. Measured, not read from the
+    /// dock's bookkeeping: the panel has to move whenever the column is on the left, whatever put it
+    /// there.
+    /// </summary>
+    private static bool ColumnOnLeft(out Rect column)
+    {
+        column = default;
+        foreach (var controller in Controllers())
+        {
+            try
+            {
+                var rect = controller != null ? controller.rectTransform : null;
+                if (rect == null || !rect.gameObject.activeInHierarchy)
+                    continue;
+                var canvas = TooltipPositionPatch.CanvasOf(rect.transform);
+                if (!TooltipPositionPatch.TryScreenRect(rect, canvas, out var bounds))
+                    continue;
+                // A column fills a side of the screen; a tooltip anchored on the board does not.
+                if (bounds.width < Screen.width * 0.2f || bounds.width > Screen.width * 0.99f)
+                    continue;
+                if (bounds.center.x >= Screen.width * 0.5f)
+                    continue;
+                column = bounds;
+                return true;
+            }
+            catch (System.Exception)
+            {
+                // A controller torn down between frames is simply not the open one.
+            }
+        }
+        return false;
+    }
+
+    private static List<CardTooltipController> Controllers()
+    {
+        var list = new List<CardTooltipController>(4);
+        try
+        {
+            var host = Il2CppTheBazaar.Data.TooltipParentComponent;
+            if (host != null)
+            {
+                if (host.CardTooltipController != null)
+                    list.Add(host.CardTooltipController);
+                if (host.SecondaryCardTooltipController != null)
+                    list.Add(host.SecondaryCardTooltipController);
+            }
+        }
+        catch (System.Exception)
+        {
+            // The host is not up yet; the scene scan below still covers the open controller.
+        }
+        try
+        {
+            var all = UnityEngine.Object.FindObjectsByType<CardTooltipController>(
+                FindObjectsInactive.Exclude,
+                FindObjectsSortMode.None
+            );
+            foreach (var controller in all)
+                if (controller != null && !list.Contains(controller))
+                    list.Add(controller);
+        }
+        catch (System.Exception)
+        {
+            // Older runtimes without FindObjectsByType keep the host-only list.
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// BPP's own touch icons live on their own overlay canvas above the game's UI, so the panel would
+    /// cover them even when it clears the column.
+    /// </summary>
+    private static List<MetricsRect> IconRects()
+    {
+        var result = new List<MetricsRect>(MaxIcons);
+        try
+        {
+            var canvases = UnityEngine.Object.FindObjectsByType<Canvas>(
+                FindObjectsInactive.Exclude,
+                FindObjectsSortMode.None
+            );
+            foreach (var canvas in canvases)
+            {
+                if (canvas == null || !canvas.name.StartsWith("BPP.TouchHud", StringComparison.Ordinal))
+                    continue;
+                var rects = canvas.GetComponentsInChildren<RectTransform>(true);
+                foreach (var rect in rects)
+                {
+                    if (rect == null || !rect.gameObject.activeInHierarchy)
+                        continue;
+                    if (!TooltipPositionPatch.TryScreenRect(rect, canvas, out var bounds))
+                        continue;
+                    if (bounds.width < MinIconPixels || bounds.height < MinIconPixels)
+                        continue;
+                    result.Add(ToRect(bounds));
+                    if (result.Count >= MaxIcons)
+                        return result;
+                }
+            }
+        }
+        catch (System.Exception)
+        {
+            // No overlay canvas in this frame: the column shift alone still applies.
+        }
+        return result;
+    }
+
+    private static MetricsRect ToRect(Rect rect) =>
+        new(rect.xMin, rect.yMin, rect.xMax, rect.yMax);
+
+    private static string Describe(Rect rect) =>
+        "("
+        + rect.xMin.ToString("0", CultureInfo.InvariantCulture)
+        + ","
+        + rect.yMin.ToString("0", CultureInfo.InvariantCulture)
+        + " "
+        + rect.width.ToString("0", CultureInfo.InvariantCulture)
+        + "x"
+        + rect.height.ToString("0", CultureInfo.InvariantCulture)
+        + ")";
+
+    private static string Path(Transform? node)
+    {
+        var parts = new List<string>(6);
+        for (var depth = 0; node != null && depth < 6; depth++)
+        {
+            parts.Add(node.name);
+            node = node.parent;
+        }
+        parts.Reverse();
+        return string.Join("/", parts);
+    }
+
+    private static void Probe(string stage)
+    {
+        if (_stages.Add(stage))
+            AndroidPatchHost.ReportProbeError(
+                "lock_variant_stage",
+                new System.InvalidOperationException(stage)
+            );
+    }
+}
