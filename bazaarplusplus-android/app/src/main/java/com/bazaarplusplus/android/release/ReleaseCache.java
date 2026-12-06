@@ -43,11 +43,21 @@ public final class ReleaseCache {
     }
 
     public ManifestState manifest() {
+        PlatformManifest carriedRelease = carried.get();
         File cache = new File(dir, "manifest.json");
         String error;
         try {
             String text = Download.text(network.apply(origin.manifestUrl()), MAX_DOCUMENT);
             PlatformManifest manifest = PlatformManifest.decode(text, origin);
+            // A carried release naming a higher version is an APK that ships its own Managed Payload.
+            // The payload is already inside the APK, but the CDN record would otherwise win and the
+            // launcher would compare the installed Mods against the older version it fetched, decide
+            // nothing changed and keep the Mods from the first install. Take the carried release so
+            // the shipped payload is staged instead of being shadowed by the network.
+            if (carriedRelease != null
+                    && ManagedPayloadStaging.compareVersions(manifest.version, carriedRelease.version) < 0) {
+                return new ManifestState(carriedRelease, false, null);
+            }
             AtomicFiles.writeUtf8(cache, text);
             return new ManifestState(manifest, false, null);
         } catch (IOException | MalformedReleaseException e) {
@@ -61,7 +71,6 @@ public final class ReleaseCache {
             } catch (MalformedReleaseException e) {
             }
         }
-        PlatformManifest carriedRelease = carried.get();
         // An APK updated offline can carry a newer release than the cache.
         PlatformManifest best = last == null ? carriedRelease
                 : carriedRelease == null || ManagedPayloadStaging.compareVersions(last.version, carriedRelease.version) >= 0
