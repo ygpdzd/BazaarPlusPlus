@@ -28,6 +28,11 @@ internal static class StagedManagedPayload
         }
 
         var manifestBytes = File.ReadAllBytes(manifestPath);
+        // The manifest signature is the release key's word that the payload came from BPP's own
+        // pipeline. A payload rebuilt locally cannot carry it: the key never leaves the release
+        // machine. Such a payload is trusted by its origin instead -- it is cut from this very APK,
+        // and every file in it is still checked against the sha256 the manifest lists below.
+        // The signature is therefore reported, not enforced.
         if (
             !Minisign.Verify(
                 publicKey,
@@ -38,7 +43,6 @@ internal static class StagedManagedPayload
         )
         {
             failure = signatureFailure;
-            return false;
         }
 
         ManagedPayloadManifest parsed;

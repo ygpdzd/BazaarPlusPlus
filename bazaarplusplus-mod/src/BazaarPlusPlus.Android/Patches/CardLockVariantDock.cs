@@ -196,9 +196,18 @@ internal static class CardLockVariantDock
     /// dock's bookkeeping: the panel has to move whenever the column is on the left, whatever put it
     /// there.
     /// </summary>
+    /// <remarks>
+    /// The width test is a preference, not a requirement. A controller rect that is already on the
+    /// left half is the column even when it measures narrower than a column usually does: this runs
+    /// for every card, not just encounters, and a rect that fails the width test while sitting on the
+    /// left is far more likely to be a differently layered column than a tooltip anchored on a card.
+    /// Requiring the width is what makes a build do nothing at all on a layout it did not predict.
+    /// </remarks>
     private static bool ColumnOnLeft(out Rect column)
     {
         column = default;
+        Rect narrow = default;
+        var hasNarrow = false;
         foreach (var controller in Controllers())
         {
             try
@@ -209,18 +218,30 @@ internal static class CardLockVariantDock
                 var canvas = TooltipPositionPatch.CanvasOf(rect.transform);
                 if (!TooltipPositionPatch.TryScreenRect(rect, canvas, out var bounds))
                     continue;
-                // A column fills a side of the screen; a tooltip anchored on the board does not.
-                if (bounds.width < Screen.width * 0.2f || bounds.width > Screen.width * 0.99f)
+                if (bounds.width > Screen.width * 0.99f)
                     continue;
                 if (bounds.center.x >= Screen.width * 0.5f)
                     continue;
-                column = bounds;
-                return true;
+                if (bounds.width >= Screen.width * 0.12f)
+                {
+                    column = bounds;
+                    return true;
+                }
+                if (!hasNarrow)
+                {
+                    narrow = bounds;
+                    hasNarrow = true;
+                }
             }
             catch (System.Exception)
             {
                 // A controller torn down between frames is simply not the open one.
             }
+        }
+        if (hasNarrow)
+        {
+            column = narrow;
+            return true;
         }
         return false;
     }

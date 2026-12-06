@@ -21,6 +21,16 @@ namespace BazaarPlusPlus.Android.Patches;
 /// item board is grown until it fills the column, and both are pushed back inside the left border by
 /// the overhang that was measured, not by a guessed constant.
 /// </remarks>
+/// <remarks>
+/// The board is found twice over, on purpose. The owning <see cref="CardTooltipController"/> is the
+/// precise answer, but which controller instance draws the raised encounter is a runtime detail: it
+/// depends on whether the long press uses the primary or the secondary column, and on whether the
+/// controller has been rebuilt since. A build that only recognises the controller route silently
+/// does nothing when that guess is wrong, which is indistinguishable from a patch that never loaded.
+/// So when no controller names a column on the left half, the monster board is looked for directly:
+/// an active <see cref="MonsterBoardTooltip"/> drawn on the left half *is* the mirrored encounter,
+/// whatever instance owns it.
+/// </remarks>
 internal static class MonsterDetailLayout
 {
     private const float ScanInterval = 1f / 6f;
@@ -30,12 +40,29 @@ internal static class MonsterDetailLayout
     private const int MaxFixups = 10;
     private const int MaxTreeNodes = 24;
 
+    /// <summary>
+    /// A board the game already fitted to the column would come back as "grow 1" and look unchanged.
+    /// The request is a bigger board, so a board that is already at the measured fill still gains a
+    /// little; 6% keeps it inside the column it just filled.
+    /// </summary>
+    private const float MinVisibleGrow = 1.06f;
+
+    /// <summary>The portrait is only shrunk when it is big enough to be the raised encounter's art.</summary>
+    private const float MinPortraitWidthFraction = 0.22f;
+    private const float MinPortraitHeightFraction = 0.20f;
+
     private sealed class Tracked
     {
         public RectTransform Node = null!;
         public Vector3 ScaleHome;
         public Vector3 PositionHome;
-        public float Offset;
+
+        // What this pass last wrote. A node whose current value differs from it was moved by the
+        // game since (the column was re-laid out), so that value becomes the new rest position
+        // instead of being treated as our own offset.
+        public Vector3 AppliedScale;
+        public Vector3 AppliedPosition;
+        public bool Applied;
         public int Fixups;
     }
 
@@ -60,24 +87,18 @@ internal static class MonsterDetailLayout
                 return;
             _nextScan = now + ScanInterval;
 
-            if (!FindDockedLeft(out var controller, out var column))
+            if (!FindDockedLeft(out var controller, out var column, out var board))
             {
                 RestoreAll();
                 return;
             }
 
-            // The board and the portrait are discovered separately and applied separately: a missing
-            // board must not stop the portrait from shrinking, and vice versa.
-            var board = controller._monsterBoardTooltip;
-            if (board != null && board.gameObject.activeInHierarchy)
-                ApplyBoard(board, column);
-            else
-                Restore(Boards);
-
-            if (Locked(controller))
-                ApplyPortrait(controller);
-            else
-                Restore(Portraits);
+            ApplyBoard(board, column);
+            // The portrait is shrunk on its own evidence: while the detail column is on the left, the
+            // raised encounter's art is the block that eats the height the item board needs. It does
+            // not depend on the controller's lock flag, which is a state of the tooltip rather than
+            // of this layout and is exactly the kind of extra condition that makes a fix look dead.
+            ApplyPortrait(controller);
         }
         catch (System.Exception exception)
         {
@@ -103,7 +124,7 @@ internal static class MonsterDetailLayout
                     continue;
                 state.Node.localScale = state.ScaleHome;
                 state.Node.localPosition = state.PositionHome;
-                state.Offset = 0;
+                state.Applied = false;
                 state.Fixups = 0;
             }
             catch (System.Exception)
@@ -115,18 +136,24 @@ internal static class MonsterDetailLayout
     }
 
     /// <summary>
-    /// Finds the open detail column while it is drawn on the left half of the screen, and the
-    /// controller that owns it.
+    /// Finds the open monster detail while it is drawn on the left half of the screen.
     /// </summary>
     /// <remarks>
-    /// The dock's own bookkeeping is deliberately not consulted: what matters here is where the column
-    /// actually is this frame, because the game re-places the tooltip on a long press.
+    /// The dock's own bookkeeping is deliberately not consulted: what matters here is where the
+    /// column actually is this frame, because the game re-places the tooltip on a long press.
     /// </remarks>
-    private static bool FindDockedLeft(out CardTooltipController controller, out Rect column)
+    private static bool FindDockedLeft(
+        out CardTooltipController? controller,
+        out Rect column,
+        out MonsterBoardTooltip board
+    )
     {
-        controller = null!;
+        controller = null;
         column = default;
+        board = null!;
         var screenWidth = (float)Screen.width;
+
+        // Route one: the controller that owns a column on the left half, and the board it names.
         foreach (var candidate in Controllers())
         {
             try
@@ -142,8 +169,12 @@ internal static class MonsterDetailLayout
                     continue;
                 if (bounds.center.x >= screenWidth * 0.5f)
                     continue;
-                controller = candidate!;
+                var owned = candidate!._monsterBoardTooltip;
+                if (owned == null || !owned.gameObject.activeInHierarchy)
+                    continue;
+                controller = candidate;
                 column = bounds;
+                board = owned;
                 return true;
             }
             catch (System.Exception)
@@ -151,7 +182,60 @@ internal static class MonsterDetailLayout
                 // A controller torn down between frames is simply not the open one.
             }
         }
+
+        // Route two: no controller matched, but a monster board is drawn on the left half. Its own
+        // parent is the column it has to fit, so the growth and the border correction still measure
+        // against something real instead of a guessed screen fraction.
+        foreach (var candidate in BoardsInScene())
+        {
+            try
+            {
+                var node = candidate.transform.TryCast<RectTransform>();
+                if (node == null || !node.gameObject.activeInHierarchy)
+                    continue;
+                var canvas = TooltipPositionPatch.CanvasOf(node);
+                if (!TooltipPositionPatch.TryScreenRect(node, canvas, out var bounds))
+                    continue;
+                if (bounds.center.x >= screenWidth * 0.5f)
+                    continue;
+                if (bounds.width < screenWidth * 0.05f)
+                    continue;
+                column = ColumnOf(node, bounds);
+                board = candidate;
+                Probe("monster_route_live_board");
+                return true;
+            }
+            catch (System.Exception)
+            {
+                // A board torn down between frames is not the open one.
+            }
+        }
         return false;
+    }
+
+    /// <summary>The rect the board has to fit, measured from its parent when that parent is bigger.</summary>
+    private static Rect ColumnOf(RectTransform node, Rect board)
+    {
+        try
+        {
+            var parent = node.parent;
+            var rect = parent != null ? parent.TryCast<RectTransform>() : null;
+            if (rect != null)
+            {
+                var canvas = TooltipPositionPatch.CanvasOf(rect.transform);
+                if (
+                    TooltipPositionPatch.TryScreenRect(rect, canvas, out var bounds)
+                    && bounds.width > board.width
+                    && bounds.width <= Screen.width * 0.99f
+                )
+                    return bounds;
+            }
+        }
+        catch (System.Exception)
+        {
+            // An unreadable parent falls through to the screen-fraction column.
+        }
+        return new Rect(0f, 0f, Screen.width * 0.45f, Screen.height);
     }
 
     private static List<CardTooltipController> Controllers()
@@ -189,6 +273,26 @@ internal static class MonsterDetailLayout
         return list;
     }
 
+    private static List<MonsterBoardTooltip> BoardsInScene()
+    {
+        var list = new List<MonsterBoardTooltip>(2);
+        try
+        {
+            var all = UnityEngine.Object.FindObjectsByType<MonsterBoardTooltip>(
+                FindObjectsInactive.Exclude,
+                FindObjectsSortMode.None
+            );
+            foreach (var candidate in all)
+                if (candidate != null)
+                    list.Add(candidate);
+        }
+        catch (System.Exception)
+        {
+            // A runtime without the enum scan has the controller route only.
+        }
+        return list;
+    }
+
     private static void ApplyBoard(MonsterBoardTooltip board, Rect column)
     {
         var node = board.transform.TryCast<RectTransform>();
@@ -206,9 +310,15 @@ internal static class MonsterDetailLayout
 
         var state = Track(Boards, node);
         // Grown against the column as measured on screen, so the ratio holds whatever local units the
-        // board's parent happens to use. A board the game already fitted comes back as 1 and stays.
+        // board's parent happens to use. A board the game already fitted comes back as 1 and gains
+        // the minimum step instead, because "already as wide as the column" still reads as "did not
+        // change" to the player who asked for a bigger board.
         var grow = MonsterDetailMetrics.BoardGrow(boardRect.width, column.width);
+        if (grow <= 1.0001f && boardRect.width > Screen.width * 0.06f)
+            grow = MinVisibleGrow;
         node.localScale = state.ScaleHome * grow;
+        state.AppliedScale = node.localScale;
+        state.Applied = true;
 
         // Scaling changes the board's own footprint, so measure again before deciding the overhang.
         if (grow > 1.0001f && !TooltipPositionPatch.TryScreenRect(node, canvas, out boardRect))
@@ -245,9 +355,8 @@ internal static class MonsterDetailLayout
         // must not drag the whole board across the panel.
         var cap = Mathf.Max(0f, column.width * MaxShiftFraction);
         var wanted = Mathf.Min(needed, cap);
-        if (wanted > state.Offset + MinUsefulPixels && state.Fixups < MaxFixups)
+        if (wanted > MinUsefulPixels && state.Fixups < MaxFixups)
         {
-            state.Offset = wanted;
             state.Fixups++;
             ShiftRight(node, state, wanted);
         }
@@ -264,7 +373,7 @@ internal static class MonsterDetailLayout
                         + " column="
                         + Describe(column)
                         + " shift="
-                        + state.Offset.ToString("0.#", CultureInfo.InvariantCulture)
+                        + state.Fixups.ToString(CultureInfo.InvariantCulture)
                         + " canvas="
                         + (canvas != null ? canvas.name : "none")
                         + " path="
@@ -278,7 +387,7 @@ internal static class MonsterDetailLayout
     /// Grows the raised encounter's portrait down: it is the block that eats the height the item
     /// board needs, and it only exists while the card is held up.
     /// </summary>
-    private static void ApplyPortrait(CardTooltipController controller)
+    private static void ApplyPortrait(CardTooltipController? controller)
     {
         CardPreviewEncounter[]? previews;
         try
@@ -291,48 +400,67 @@ internal static class MonsterDetailLayout
         catch (System.Exception)
         {
             Probe("monster_no_preview_api");
-            DumpTree(controller);
+            if (controller != null)
+                DumpTree(controller);
             return;
         }
         if (previews == null || previews.Length == 0)
         {
             Probe("monster_no_preview");
-            DumpTree(controller);
+            if (controller != null)
+                DumpTree(controller);
             return;
         }
 
         var applied = false;
         foreach (var preview in previews)
         {
-            if (preview == null || preview._portraitImage == null)
-                continue;
-            var node = preview._rectTransform;
-            if (node == null || !node.gameObject.activeInHierarchy)
-                continue;
-            var state = Track(Portraits, node);
-            node.localScale = state.ScaleHome * MonsterDetailMetrics.PortraitScale;
-            applied = true;
-            if (Dumped.Add(node.Pointer))
+            try
             {
-                AndroidPatchHost.ReportProbeError(
-                    "monster_portrait",
-                    new System.InvalidOperationException(
-                        "scale="
-                            + MonsterDetailMetrics.PortraitScale.ToString("0.###", CultureInfo.InvariantCulture)
-                            + " rect="
-                            + node.rect.width.ToString("0.#", CultureInfo.InvariantCulture)
-                            + "x"
-                            + node.rect.height.ToString("0.#", CultureInfo.InvariantCulture)
-                            + " path="
-                            + Path(node)
-                    )
-                );
+                if (preview == null || preview._portraitImage == null)
+                    continue;
+                var node = preview._rectTransform;
+                if (node == null || !node.gameObject.activeInHierarchy)
+                    continue;
+                var canvas = TooltipPositionPatch.CanvasOf(node.transform);
+                if (!TooltipPositionPatch.TryScreenRect(node, canvas, out var rect))
+                    continue;
+                // Only the raised encounter's art is that big; card thumbnails in a hand or a shelf
+                // are not, and shrinking those would be a different, unwanted change.
+                if (rect.width < Screen.width * MinPortraitWidthFraction)
+                    continue;
+                if (rect.height < Screen.height * MinPortraitHeightFraction)
+                    continue;
+                var state = Track(Portraits, node);
+                node.localScale = state.ScaleHome * MonsterDetailMetrics.PortraitScale;
+                state.AppliedScale = node.localScale;
+                state.Applied = true;
+                applied = true;
+                if (Dumped.Add(node.Pointer))
+                {
+                    AndroidPatchHost.ReportProbeError(
+                        "monster_portrait",
+                        new System.InvalidOperationException(
+                            "scale="
+                                + MonsterDetailMetrics.PortraitScale.ToString("0.###", CultureInfo.InvariantCulture)
+                                + " screen="
+                                + Describe(rect)
+                                + " path="
+                                + Path(node)
+                        )
+                    );
+                }
+            }
+            catch (System.Exception)
+            {
+                // A preview torn down between frames is not the raised one.
             }
         }
         if (!applied)
         {
             Probe("monster_no_preview");
-            DumpTree(controller);
+            if (controller != null)
+                DumpTree(controller);
         }
     }
 
@@ -387,8 +515,30 @@ internal static class MonsterDetailLayout
                 Node = node,
                 ScaleHome = node.localScale,
                 PositionHome = node.localPosition,
+                AppliedScale = node.localScale,
+                AppliedPosition = node.localPosition,
             };
             tracked[node.Pointer] = state;
+            return state;
+        }
+        // The game re-lays the column out on every long press; when it does, the node lands somewhere
+        // this pass did not put it. That position is the new native rest, not a stale offset.
+        try
+        {
+            if (state.Applied && (node.localPosition - state.AppliedPosition).sqrMagnitude > 1e-4f)
+            {
+                state.PositionHome = node.localPosition;
+                state.AppliedPosition = node.localPosition;
+            }
+            if (state.Applied && (node.localScale - state.AppliedScale).sqrMagnitude > 1e-6f)
+            {
+                state.ScaleHome = node.localScale;
+                state.AppliedScale = node.localScale;
+            }
+        }
+        catch (System.Exception)
+        {
+            // A node torn down between frames keeps whatever rest position it had.
         }
         return state;
     }
@@ -407,18 +557,7 @@ internal static class MonsterDetailLayout
         if (Mathf.Abs(scale) < 1e-5f)
             return;
         node.localPosition = state.PositionHome + Vector3.right * (pixels / scale);
-    }
-
-    private static bool Locked(CardTooltipController controller)
-    {
-        try
-        {
-            return controller.IsLocked;
-        }
-        catch (System.Exception)
-        {
-            return false;
-        }
+        state.AppliedPosition = node.localPosition;
     }
 
     private static string Describe(Rect rect) =>
