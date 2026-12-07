@@ -37,6 +37,15 @@ internal static class MonsterDetailLayout
     private const float MinUsefulPixels = 1f;
     private const int MaxTreeNodes = 24;
 
+    /// <summary>
+    /// How long the docked detail may go missing before the layout is restored. The tooltip animates
+    /// and the controller re-links its board across a long press, so a single frame (or a couple of
+    /// scans) where FindDockedLeft comes up empty is normal. Restoring on that instant was the
+    /// "board flashes back to its old place for a frame" the player saw; only a persistent miss means
+    /// the detail actually closed.
+    /// </summary>
+    private const float RestoreGraceSeconds = 0.6f;
+
     /// <summary>Clear space left between the board's left edge and the detail column's right edge.</summary>
     private const float ColumnClearGapPixels = 12f;
 
@@ -67,6 +76,9 @@ internal static class MonsterDetailLayout
 
     private static float _nextScan;
     private static int _errorReports;
+    private static float _lastDockedAt;
+    private static float _lastRestoreReport;
+    private static int _restoreCount;
 
     /// <summary>
     /// Called from the tooltip late pass: after the game has laid the column out for this frame.
@@ -82,10 +94,14 @@ internal static class MonsterDetailLayout
 
             if (!FindDockedLeft(out var controller, out var column, out var board))
             {
-                RestoreAll();
+                // A one- or two-frame miss while the tooltip animates is not a close: hold the layout
+                // and only restore once the detail has stayed gone for the grace window.
+                if (now - _lastDockedAt > RestoreGraceSeconds)
+                    RestoreAll();
                 return;
             }
 
+            _lastDockedAt = now;
             ApplyBoard(board, column);
             // The portrait is shrunk on its own evidence: while the detail column is on the left, the
             // raised encounter's art is the block that eats the height the item board needs. It does
@@ -103,6 +119,23 @@ internal static class MonsterDetailLayout
     /// <summary>Puts every scaled and shifted node back where the game left it.</summary>
     public static void RestoreAll()
     {
+        _restoreCount++;
+        var now = Time.unscaledTime;
+        // Report the restore rate so the next build can tell a real close from a flicker: with the
+        // grace window in place the count should only rise when the detail actually closes.
+        if (now - _lastRestoreReport > 3f)
+        {
+            _lastRestoreReport = now;
+            AndroidPatchHost.ReportProbeError(
+                "monster_restore",
+                new System.InvalidOperationException(
+                    "restoreCount="
+                    + _restoreCount.ToString(CultureInfo.InvariantCulture)
+                    + " t="
+                    + now.ToString("0.0", CultureInfo.InvariantCulture)
+                )
+            );
+        }
         Restore(Boards);
         Restore(Portraits);
     }
