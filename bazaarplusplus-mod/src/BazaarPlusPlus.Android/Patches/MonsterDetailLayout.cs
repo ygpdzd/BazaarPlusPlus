@@ -31,7 +31,6 @@ namespace BazaarPlusPlus.Android.Patches;
 /// </remarks>
 internal static class MonsterDetailLayout
 {
-    private const float ScanInterval = 1f / 6f;
     private const float MinUsefulPixels = 1f;
 
     /// <summary>
@@ -63,7 +62,6 @@ internal static class MonsterDetailLayout
     private static readonly Dictionary<IntPtr, float> _dumpedAt = new();
     private static readonly HashSet<string> Stages = new();
 
-    private static float _nextScan;
     private static int _errorReports;
     private static float _lastDockedAt;
     private static float _lastRestoreReport;
@@ -77,10 +75,12 @@ internal static class MonsterDetailLayout
         try
         {
             var now = Time.unscaledTime;
-            if (now < _nextScan)
-                return;
-            _nextScan = now + ScanInterval;
 
+            // No throttle: the move must land on the very first frame and hold through the game's
+            // open animation. A throttled scan lets the game's per-frame re-layout drag the content
+            // back between scans, which reads as a slide from the old spot to the new one. Running
+            // every frame pins the content to the solved position, so it appears already there; the
+            // early-out below is O(1) host-field reads, so per-frame stays cheap.
             if (!FindDockedLeft(out _, out var column, out var board))
             {
                 // A one- or two-frame miss while the tooltip animates is not a close: hold the layout

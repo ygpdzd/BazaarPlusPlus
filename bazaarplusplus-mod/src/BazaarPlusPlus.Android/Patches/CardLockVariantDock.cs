@@ -20,7 +20,6 @@ namespace BazaarPlusPlus.Android.Patches;
 /// </remarks>
 internal static class CardLockVariantDock
 {
-    private const float ScanInterval = 1f / 8f;
     private const float MinUsefulPixels = 1.5f;
 
     /// <summary>Clear space left between the panel and the detail column it is moved out from under.</summary>
@@ -49,7 +48,6 @@ internal static class CardLockVariantDock
     // runs every scan (8/sec) and touches every node of the panel; caching the three references once
     // and re-validating them against the root pointer and Unity liveness makes it O(1) afterwards.
     private static readonly Dictionary<IntPtr, RowTargets> _rows = new();
-    private static float _nextScan;
     private static int _errors;
 
     /// <summary>Called from the tooltip late pass, after the game has placed both the card and the panel.</summary>
@@ -57,11 +55,8 @@ internal static class CardLockVariantDock
     {
         try
         {
-            var now = Time.unscaledTime;
-            if (now < _nextScan)
-                return;
-            _nextScan = now + ScanInterval;
-
+            // No throttle: the pickers are moved on the very first frame and held there through the
+            // open animation, so they appear at the shifted spot instead of sliding to it.
             var panel = CardLockVariantPanel.Active;
             var root = panel != null ? panel._panelRoot : null;
             if (root == null || !root.gameObject.activeInHierarchy)
