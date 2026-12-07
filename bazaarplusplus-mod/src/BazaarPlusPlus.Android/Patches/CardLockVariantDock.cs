@@ -36,7 +36,7 @@ internal static class CardLockVariantDock
 
     private static readonly Dictionary<IntPtr, Tracked> _tracked = new();
     private static readonly HashSet<string> _stages = new();
-    private static readonly HashSet<IntPtr> _dumped = new();
+    private static readonly Dictionary<IntPtr, float> _dumped = new();
     private static float _nextScan;
     private static int _errors;
 
@@ -150,7 +150,7 @@ internal static class CardLockVariantDock
             }
         }
 
-        if (_dumped.Add(node.Pointer))
+        if (DumpNow(node.Pointer))
         {
             AndroidPatchHost.ReportProbeError(
                 "lock_variant_dock",
@@ -353,5 +353,14 @@ internal static class CardLockVariantDock
                 "lock_variant_stage",
                 new System.InvalidOperationException(stage)
             );
+    }
+
+    private static bool DumpNow(IntPtr pointer)
+    {
+        var now = Time.unscaledTime;
+        if (_dumped.TryGetValue(pointer, out var last) && now - last < 3f)
+            return false;
+        _dumped[pointer] = now;
+        return true;
     }
 }

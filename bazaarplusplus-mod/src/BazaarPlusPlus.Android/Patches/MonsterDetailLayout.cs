@@ -68,7 +68,7 @@ internal static class MonsterDetailLayout
 
     private static readonly Dictionary<IntPtr, Tracked> Boards = new();
     private static readonly Dictionary<IntPtr, Tracked> Portraits = new();
-    private static readonly HashSet<IntPtr> Dumped = new();
+    private static readonly Dictionary<IntPtr, float> _dumpedAt = new();
     private static readonly HashSet<IntPtr> Trees = new();
     private static readonly HashSet<string> Stages = new();
 
@@ -361,7 +361,7 @@ internal static class MonsterDetailLayout
             ShiftRight(node, state, wanted);
         }
 
-        if (Dumped.Add(node.Pointer))
+        if (DumpNow(node.Pointer))
         {
             AndroidPatchHost.ReportProbeError(
                 "monster_detail",
@@ -378,6 +378,7 @@ internal static class MonsterDetailLayout
                         + (canvas != null ? canvas.name : "none")
                         + " path="
                         + Path(node)
+                        + SocketsDescribe(board)
                 )
             );
         }
@@ -436,15 +437,29 @@ internal static class MonsterDetailLayout
                 state.AppliedScale = node.localScale;
                 state.Applied = true;
                 applied = true;
-                if (Dumped.Add(node.Pointer))
+                if (DumpNow(node.Pointer))
                 {
+                    var portraitImage = preview._portraitImage;
+                    var portraitRect = "none";
+                    if (portraitImage != null && portraitImage.rectTransform != null)
+                    {
+                        if (TooltipPositionPatch.TryScreenRect(portraitImage.rectTransform, canvas, out var pr))
+                            portraitRect = Describe(pr)
+                                + "s="
+                                + portraitImage.rectTransform.localScale.x.ToString(
+                                    "0.##",
+                                    CultureInfo.InvariantCulture
+                                );
+                    }
                     AndroidPatchHost.ReportProbeError(
                         "monster_portrait",
                         new System.InvalidOperationException(
                             "scale="
                                 + MonsterDetailMetrics.PortraitScale.ToString("0.###", CultureInfo.InvariantCulture)
-                                + " screen="
+                                + " preview="
                                 + Describe(rect)
+                                + " portrait="
+                                + portraitRect
                                 + " path="
                                 + Path(node)
                         )
@@ -590,5 +605,83 @@ internal static class MonsterDetailLayout
                 "monster_detail_stage",
                 new System.InvalidOperationException(stage)
             );
+    }
+
+    /// <summary>
+    /// Probes again a few seconds after the last report, so a re-opened tooltip (a fresh long press in
+    /// a run, not the preloaded one in the menu) also reports its real geometry instead of being
+    /// swallowed by a one-shot flag.
+    /// </summary>
+    private static bool DumpNow(IntPtr pointer)
+    {
+        var now = Time.unscaledTime;
+        if (_dumpedAt.TryGetValue(pointer, out var last) && now - last < 3f)
+            return false;
+        _dumpedAt[pointer] = now;
+        return true;
+    }
+
+    /// <summary>
+    /// Names and measures the parts of the board the player calls the "阵容": the item sockets, the
+    /// carpet they sit on, the skill row and the health readout. Their screen rectangles are what the
+    /// growth and shift have to be solved against.
+    /// </summary>
+    private static string SocketsDescribe(MonsterBoardTooltip board)
+    {
+        try
+        {
+            var canvas = TooltipPositionPatch.CanvasOf(board.transform);
+            var text = new StringBuilder();
+            var sockets = board._sockets;
+            if (sockets != null)
+            {
+                text.Append(" sockets=").Append(sockets.Length);
+                for (var i = 0; i < sockets.Length && i < 10; i++)
+                {
+                    var socket = sockets[i];
+                    if (socket == null)
+                    {
+                        text.Append(" null");
+                        continue;
+                    }
+                    if (TooltipPositionPatch.TryScreenRect(socket, canvas, out var r))
+                        text.Append(' ')
+                            .Append(i)
+                            .Append(':')
+                            .Append(Describe(r))
+                            .Append("s=")
+                            .Append(socket.localScale.x.ToString("0.##", CultureInfo.InvariantCulture));
+                    else
+                        text.Append(' ').Append(i).Append(":norect");
+                }
+            }
+            else
+            {
+                text.Append(" sockets=null");
+            }
+            var carpet = board._carpetImage;
+            if (carpet != null && carpet.rectTransform != null)
+            {
+                if (TooltipPositionPatch.TryScreenRect(carpet.rectTransform, canvas, out var cr))
+                    text.Append(" carpet=").Append(Describe(cr));
+            }
+            var skill = board._skillParent;
+            if (skill != null && TooltipPositionPatch.TryScreenRect(skill, canvas, out var sr))
+                text.Append(" skill=")
+                    .Append(Describe(sr))
+                    .Append("s=")
+                    .Append(skill.localScale.x.ToString("0.##", CultureInfo.InvariantCulture));
+            var health = board._healthText;
+            if (health != null && health.rectTransform != null)
+            {
+                if (TooltipPositionPatch.TryScreenRect(health.rectTransform, canvas, out var hr))
+                    text.Append(" health=").Append(Describe(hr));
+            }
+            return text.ToString();
+        }
+        catch (System.Exception)
+        {
+            return " sockets:error";
+        }
     }
 }
