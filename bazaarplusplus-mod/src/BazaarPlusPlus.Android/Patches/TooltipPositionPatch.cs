@@ -399,13 +399,16 @@ internal static class TooltipPositionPatch
             Restore(dock, node);
             return;
         }
-        // While the game is loading (or between scenes) it parks the tooltip off-screen and the
-        // native placement that parks it also lands here. Mirroring a parked panel would drag the
-        // hidden panel into view -- the "card info bar appears at ~90% load" bug. Once the scene has
-        // settled, that same parked panel is the real detail column and DockLeft slides it onto the
-        // left edge on purpose.
-        if (AndroidNativeHud.IsChangingScene)
+        // The game parks the tooltip off-screen both while loading (the lock-mode panel is preloaded
+        // around the ~90% point) and as a hide mechanism in play, and the native placement that parks
+        // it also lands here. Mirroring a parked panel drags the hidden one into view -- the "card
+        // info bar appears at ~90% load" bug. Scene state alone cannot catch it: the preload can land
+        // after the scene already counts as settled. The parked panel is a real detail column only
+        // once a card is being inspected, so gate on that instead; IsInspectingCard also covers the
+        // secondary column, which borrows the primary's card rather than setting its own.
+        if (!AndroidNativeHud.IsInspectingCard)
         {
+            Probe("not_inspecting");
             dock.Left = false;
             return;
         }
