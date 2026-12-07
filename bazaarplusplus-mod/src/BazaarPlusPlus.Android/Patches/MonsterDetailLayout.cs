@@ -53,6 +53,19 @@ internal static class MonsterDetailLayout
     private const float MinPortraitWidthFraction = 0.22f;
     private const float MinPortraitHeightFraction = 0.20f;
 
+    /// <summary>
+    /// The monster portrait ("头像") node keeps this share of its native scale. The game draws it at
+    /// scale 2 (100px on screen); the player asked for a smaller portrait, so it is drawn at 0.7 of
+    /// that (scale 1.4, 70px). Applied around the node's own pivot, so its centre stays put.
+    /// </summary>
+    private const float PortraitTargetScale = 0.7f;
+
+    /// <summary>
+    /// The roster ("阵容") node grows by this multiple of its native scale. The carpet carries the ten
+    /// item sockets; scaling the carpet scales its children too, so the whole grid grows together.
+    /// </summary>
+    private const float RosterTargetScale = 1.25f;
+
     private sealed class Tracked
     {
         public RectTransform Node = null!;
@@ -70,6 +83,7 @@ internal static class MonsterDetailLayout
 
     private static readonly Dictionary<IntPtr, Tracked> Boards = new();
     private static readonly Dictionary<IntPtr, Tracked> Portraits = new();
+    private static readonly Dictionary<IntPtr, Tracked> Scalings = new();
     private static readonly Dictionary<IntPtr, float> _dumpedAt = new();
     private static readonly HashSet<IntPtr> Trees = new();
     private static readonly HashSet<string> Stages = new();
@@ -138,6 +152,7 @@ internal static class MonsterDetailLayout
         }
         Restore(Boards);
         Restore(Portraits);
+        Restore(Scalings);
     }
 
     private static void Restore(Dictionary<IntPtr, Tracked> tracked)
@@ -349,6 +364,9 @@ internal static class MonsterDetailLayout
         }
 
         var state = Track(Boards, content);
+        // Scale the portrait down and the roster up before measuring, so the move below solves against
+        // the scaled content (a grown carpet shifts the left edge and the move re-corrects it).
+        ApplyScaling(board, content, canvas);
         // Measure the content's left edge (sockets / carpet), not the full-screen root's, then move
         // the content by exactly the amount that puts that edge clear of the column. Incremental and
         // self-stabilising: once the content clears the column the delta is zero and the write stops,
@@ -462,6 +480,79 @@ internal static class MonsterDetailLayout
         catch (System.Exception)
         {
             // An unreadable board keeps whatever the caller measured.
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Scales the portrait down and the roster up. Both are absolute writes (home scale times a fixed
+    /// factor) so they hold steady across frames, unlike the incremental position shift; the game's
+    /// own re-layout is detected by <see cref="Track"/> and re-applied on top of it.
+    /// </summary>
+    private static void ApplyScaling(MonsterBoardTooltip board, RectTransform content, Canvas? canvas)
+    {
+        // The portrait. It lives under MainSize as a "CardPosition" node; the interop surface does not
+        // expose a portrait field, so it is found by name.
+        var portrait = FindChild(content, "CardPosition");
+        if (portrait != null)
+        {
+            var state = Track(Scalings, portrait);
+            portrait.localScale = state.ScaleHome * PortraitTargetScale;
+            state.AppliedScale = portrait.localScale;
+            state.Applied = true;
+        }
+        else
+        {
+            Probe("monster_no_portrait_node");
+        }
+
+        // The roster. Scaling the carpet scales its socket children too, so the whole grid grows.
+        var carpet = board._carpetImage;
+        if (carpet != null && carpet.rectTransform != null)
+        {
+            var node = carpet.rectTransform;
+            var state = Track(Scalings, node);
+            node.localScale = state.ScaleHome * RosterTargetScale;
+            state.AppliedScale = node.localScale;
+            state.Applied = true;
+        }
+
+        if (DumpNow(content.Pointer))
+        {
+            var text = new StringBuilder("monster_scale");
+            if (portrait != null)
+                text.Append(" portrait=").Append(ScaleLine(portrait, canvas));
+            if (carpet != null && carpet.rectTransform != null)
+                text.Append(" carpet=").Append(ScaleLine(carpet.rectTransform, canvas));
+            AndroidPatchHost.ReportProbeError(
+                "monster_scale",
+                new System.InvalidOperationException(text.ToString())
+            );
+        }
+    }
+
+    private static string ScaleLine(RectTransform node, Canvas? canvas)
+    {
+        var text = new StringBuilder(Path(node));
+        text.Append(" s=").Append(node.localScale.x.ToString("0.##", CultureInfo.InvariantCulture));
+        if (TooltipPositionPatch.TryScreenRect(node, canvas, out var rect))
+            text.Append(' ').Append(Describe(rect));
+        return text.ToString();
+    }
+
+    private static RectTransform? FindChild(RectTransform root, string name)
+    {
+        try
+        {
+            foreach (var node in root.GetComponentsInChildren<RectTransform>(true))
+            {
+                if (node != null && node.name == name)
+                    return node;
+            }
+        }
+        catch (System.Exception)
+        {
+            // An unreadable tree keeps the portrait unfound this frame.
         }
         return null;
     }
