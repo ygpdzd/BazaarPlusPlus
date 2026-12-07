@@ -32,9 +32,23 @@ internal static class CardLockVariantDock
         public Vector3 Home;
     }
 
+    /// <summary>The three named picker rows, found once per panel and reused while it lives.</summary>
+    private sealed class RowTargets
+    {
+        public RectTransform? Tier;
+        public RectTransform? Enchantment;
+        public RectTransform? Reset;
+        public bool Complete => Tier != null && Enchantment != null && Reset != null;
+    }
+
     private static readonly Dictionary<IntPtr, Tracked> _tracked = new();
     private static readonly HashSet<string> _stages = new();
     private static readonly Dictionary<IntPtr, float> _dumped = new();
+
+    // The three rows are looked up by walking the panel subtree (GetComponentsInChildren). The walk
+    // runs every scan (8/sec) and touches every node of the panel; caching the three references once
+    // and re-validating them against the root pointer and Unity liveness makes it O(1) afterwards.
+    private static readonly Dictionary<IntPtr, RowTargets> _rows = new();
     private static float _nextScan;
     private static int _errors;
 
@@ -96,9 +110,7 @@ internal static class CardLockVariantDock
         // the dropdown list items, which made the bounds full-screen and the shift drift a little more
         // right on every selection.
         var targets = new List<RectTransform>(3);
-        AddNamed(root, "TierGroup", targets);
-        AddNamed(root, "EnchantmentGroup", targets);
-        AddNamed(root, "ResetButton", targets);
+        RowsOf(root, targets);
         if (targets.Count == 0)
         {
             Probe("lock_variant_no_controls");
@@ -151,17 +163,55 @@ internal static class CardLockVariantDock
         }
     }
 
-    /// <summary>Finds the first descendant with the given name and adds it to the list.</summary>
-    private static void AddNamed(RectTransform root, string name, List<RectTransform> into)
+    /// <summary>
+    /// Fills <paramref name="into"/> with the three named picker rows. The walk happens once per
+    /// panel; the references are cached against the root pointer and reused until the panel is torn
+    /// down (Unity null on a destroyed node) or rebuilt under a fresh pointer.
+    /// </summary>
+    private static void RowsOf(RectTransform root, List<RectTransform> into)
+    {
+        if (
+            _rows.TryGetValue(root.Pointer, out var rows)
+            && rows.Complete
+            && rows.Tier != null
+            && rows.Enchantment != null
+            && rows.Reset != null
+        )
+        {
+            into.Add(rows.Tier);
+            into.Add(rows.Enchantment);
+            into.Add(rows.Reset);
+            return;
+        }
+
+        rows = new RowTargets
+        {
+            Tier = FindNamed(root, "TierGroup"),
+            Enchantment = FindNamed(root, "EnchantmentGroup"),
+            Reset = FindNamed(root, "ResetButton"),
+        };
+        // Cache only a complete row set; a partial panel is left uncached so the next scan finds the
+        // rows that were still being laid out.
+        if (rows.Complete)
+            _rows[root.Pointer] = rows;
+
+        if (rows.Tier != null)
+            into.Add(rows.Tier);
+        if (rows.Enchantment != null)
+            into.Add(rows.Enchantment);
+        if (rows.Reset != null)
+            into.Add(rows.Reset);
+    }
+
+    /// <summary>Finds the first descendant with the given name.</summary>
+    private static RectTransform? FindNamed(RectTransform root, string name)
     {
         foreach (var node in root.GetComponentsInChildren<RectTransform>(true))
         {
             if (node != null && node.name == name)
-            {
-                into.Add(node);
-                return;
-            }
+                return node;
         }
+        return null;
     }
 
     /// <summary>
@@ -309,40 +359,8 @@ internal static class CardLockVariantDock
         return false;
     }
 
-    private static List<CardTooltipController> Controllers()
-    {
-        var list = new List<CardTooltipController>(4);
-        try
-        {
-            var host = Il2CppTheBazaar.Data.TooltipParentComponent;
-            if (host != null)
-            {
-                if (host.CardTooltipController != null)
-                    list.Add(host.CardTooltipController);
-                if (host.SecondaryCardTooltipController != null)
-                    list.Add(host.SecondaryCardTooltipController);
-            }
-        }
-        catch (System.Exception)
-        {
-            // The host is not up yet; the scene scan below still covers the open controller.
-        }
-        try
-        {
-            var all = UnityEngine.Object.FindObjectsByType<CardTooltipController>(
-                FindObjectsInactive.Exclude,
-                FindObjectsSortMode.None
-            );
-            foreach (var controller in all)
-                if (controller != null && !list.Contains(controller))
-                    list.Add(controller);
-        }
-        catch (System.Exception)
-        {
-            // Older runtimes without FindObjectsByType keep the host-only list.
-        }
-        return list;
-    }
+    private static IReadOnlyList<CardTooltipController> Controllers() =>
+        TooltipSceneRegistry.Controllers();
 
     private static string Describe(Rect rect) =>
         "("

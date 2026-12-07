@@ -257,60 +257,11 @@ internal static class MonsterDetailLayout
         return new Rect(0f, 0f, Screen.width * 0.45f, Screen.height);
     }
 
-    private static List<CardTooltipController> Controllers()
-    {
-        var list = new List<CardTooltipController>(4);
-        try
-        {
-            var host = Il2CppTheBazaar.Data.TooltipParentComponent;
-            if (host != null)
-            {
-                if (host.CardTooltipController != null)
-                    list.Add(host.CardTooltipController);
-                if (host.SecondaryCardTooltipController != null)
-                    list.Add(host.SecondaryCardTooltipController);
-            }
-        }
-        catch (System.Exception)
-        {
-            // The host is not up yet; the scene scan below still covers the open controller.
-        }
-        try
-        {
-            var all = UnityEngine.Object.FindObjectsByType<CardTooltipController>(
-                FindObjectsInactive.Exclude,
-                FindObjectsSortMode.None
-            );
-            foreach (var candidate in all)
-                if (candidate != null && !list.Contains(candidate))
-                    list.Add(candidate);
-        }
-        catch (System.Exception)
-        {
-            // Older runtimes without FindObjectsByType keep the host-only list.
-        }
-        return list;
-    }
+    private static IReadOnlyList<CardTooltipController> Controllers() =>
+        TooltipSceneRegistry.Controllers();
 
-    private static List<MonsterBoardTooltip> BoardsInScene()
-    {
-        var list = new List<MonsterBoardTooltip>(2);
-        try
-        {
-            var all = UnityEngine.Object.FindObjectsByType<MonsterBoardTooltip>(
-                FindObjectsInactive.Exclude,
-                FindObjectsSortMode.None
-            );
-            foreach (var candidate in all)
-                if (candidate != null)
-                    list.Add(candidate);
-        }
-        catch (System.Exception)
-        {
-            // A runtime without the enum scan has the controller route only.
-        }
-        return list;
-    }
+    private static IReadOnlyList<MonsterBoardTooltip> BoardsInScene() =>
+        TooltipSceneRegistry.Boards();
 
     private static void ApplyBoard(MonsterBoardTooltip board, Rect column)
     {
