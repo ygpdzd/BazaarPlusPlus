@@ -62,7 +62,6 @@ internal static class MonsterDetailLayout
     private static readonly Dictionary<IntPtr, Tracked> Boards = new();
     private static readonly Dictionary<IntPtr, Tracked> Portraits = new();
     private static readonly Dictionary<IntPtr, float> _dumpedAt = new();
-    private static readonly Dictionary<IntPtr, float> _boardHomeMinX = new();
     private static readonly HashSet<IntPtr> Trees = new();
     private static readonly HashSet<string> Stages = new();
 
@@ -106,7 +105,6 @@ internal static class MonsterDetailLayout
     {
         Restore(Boards);
         Restore(Portraits);
-        _boardHomeMinX.Clear();
     }
 
     private static void Restore(Dictionary<IntPtr, Tracked> tracked)
@@ -191,7 +189,10 @@ internal static class MonsterDetailLayout
                 var canvas = TooltipPositionPatch.CanvasOf(node);
                 if (!TooltipPositionPatch.TryScreenRect(node, canvas, out var bounds))
                     continue;
-                if (bounds.center.x >= screenWidth * 0.5f)
+                // The board is full-screen, so its centre is always at (or past) the midline and a
+                // centre test would never match it once it has been nudged right. Its left edge is
+                // what places the content on the mirrored side, so that edge is the test.
+                if (bounds.xMin >= screenWidth * 0.5f)
                     continue;
                 if (bounds.width < screenWidth * 0.05f)
                     continue;
@@ -304,24 +305,20 @@ internal static class MonsterDetailLayout
         }
 
         var state = Track(Boards, node);
-        // The board is the whole raised monster view (portrait + item board), which the game lays
-        // out full-screen (its native width equals the screen). The earlier "grow the board" step
-        // only blew the already-full-screen art past both screen edges and then, because the board
-        // ended up wider than the screen, the overhang correction declined to move at all -- which is
-        // exactly the "did not shift right" the player reported. The portrait shrink / roster grow
-        // are applied to the board's inner nodes once the hierarchy is known; here the board is only
-        // moved right until it clears the detail column, measured from its native rest position so
-        // the write does not feed its own result back in.
-        var homeMinX = HomeMinX(node, state, boardRect.xMin);
-        var shift = (float)MonsterDetailMetrics.ShiftToClearColumn(
-            homeMinX,
-            column.xMax,
-            ColumnClearGapPixels
-        );
-        if (shift > MinUsefulPixels)
+        // The board root is full-screen; its own xMin sits off-screen (negative), so shifting by
+        // that drove the roster far past the right edge. Measure the left edge of the content the
+        // player calls the "阵容" (sockets / carpet / skill / health) and move the board by exactly
+        // the amount that clears that content of the column. The move is incremental against the
+        // content measured this frame, so it is self-stabilising: once the content clears the column
+        // the delta is zero and the write stops, and if the game snaps the board back the next pass
+        // measures the larger delta and corrects again.
+        var contentMinX = ContentMinX(board, canvas, boardRect.xMin);
+        var targetMinX = column.xMax + ColumnClearGapPixels;
+        var delta = targetMinX - contentMinX;
+        if (Mathf.Abs(delta) > MinUsefulPixels)
         {
             state.Fixups++;
-            ShiftRight(node, state, shift);
+            ShiftBy(node, state, delta);
             state.Applied = true;
         }
 
@@ -335,10 +332,10 @@ internal static class MonsterDetailLayout
                         + Describe(boardRect)
                         + " column="
                         + Describe(column)
-                        + " shift="
-                        + shift.ToString("0", CultureInfo.InvariantCulture)
-                        + " homeMinX="
-                        + homeMinX.ToString("0", CultureInfo.InvariantCulture)
+                        + " delta="
+                        + delta.ToString("0", CultureInfo.InvariantCulture)
+                        + " contentMinX="
+                        + contentMinX.ToString("0", CultureInfo.InvariantCulture)
                         + " fixups="
                         + state.Fixups.ToString(CultureInfo.InvariantCulture)
                         + " canvas="
@@ -352,18 +349,38 @@ internal static class MonsterDetailLayout
     }
 
     /// <summary>
-    /// The board's native rest position on the left, remembered the first time the board is seen so
-    /// that every later pass solves against the same baseline instead of against the already-moved
-    /// board (which would drive the shift back to zero frame by frame).
+    /// The leftmost screen edge of the content the player calls the "阵容": the sockets and the
+    /// carpet they sit on. The board root itself is full-screen and its edge is off-screen, so the
+    /// shift must be solved against this content, not the root.
     /// </summary>
-    private static float HomeMinX(RectTransform node, Tracked state, float currentMinX)
+    private static float ContentMinX(MonsterBoardTooltip board, Canvas? canvas, float fallback)
     {
-        if (!state.Applied)
+        var min = fallback;
+        try
         {
-            _boardHomeMinX[node.Pointer] = currentMinX;
-            return currentMinX;
+            var sockets = board._sockets;
+            if (sockets != null)
+            {
+                foreach (var socket in sockets)
+                {
+                    if (socket == null)
+                        continue;
+                    if (TooltipPositionPatch.TryScreenRect(socket, canvas, out var r))
+                        min = Mathf.Min(min, r.xMin);
+                }
+            }
+            var carpet = board._carpetImage;
+            if (carpet != null && carpet.rectTransform != null)
+            {
+                if (TooltipPositionPatch.TryScreenRect(carpet.rectTransform, canvas, out var cr))
+                    min = Mathf.Min(min, cr.xMin);
+            }
         }
-        return _boardHomeMinX.TryGetValue(node.Pointer, out var home) ? home : currentMinX;
+        catch (System.Exception)
+        {
+            // An unreadable part falls back to the board edge.
+        }
+        return min;
     }
 
     /// <summary>
@@ -609,7 +626,7 @@ internal static class MonsterDetailLayout
         return state;
     }
 
-    private static void ShiftRight(RectTransform node, Tracked state, float pixels)
+    private static void ShiftBy(RectTransform node, Tracked state, float pixels)
     {
         // A layout group would overwrite the position on its next rebuild, so the shift is skipped
         // there instead of being applied for one frame and lost.
@@ -622,7 +639,7 @@ internal static class MonsterDetailLayout
         var scale = parent != null ? parent.lossyScale.x : 0f;
         if (Mathf.Abs(scale) < 1e-5f)
             return;
-        node.localPosition = state.PositionHome + Vector3.right * (pixels / scale);
+        node.localPosition += Vector3.right * (pixels / scale);
         state.AppliedPosition = node.localPosition;
     }
 

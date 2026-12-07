@@ -26,14 +26,11 @@ internal static class CardLockVariantDock
     private const float MinUsefulPixels = 1.5f;
     private const float MinIconPixels = 6f;
     private const int MaxIcons = 12;
-    private const int MaxFixups = 3;
 
     private sealed class Tracked
     {
         public RectTransform Node = null!;
         public Vector3 Home;
-        public Vector2 Offset;
-        public int Fixups;
     }
 
     private static readonly Dictionary<IntPtr, Tracked> _tracked = new();
@@ -91,25 +88,42 @@ internal static class CardLockVariantDock
         _tracked.Clear();
     }
 
-    private static void Apply(RectTransform node, Rect columnRect)
+    private static void Apply(RectTransform root, Rect columnRect)
     {
-        var canvas = TooltipPositionPatch.CanvasOf(node.transform);
-        if (!TooltipPositionPatch.TryScreenRect(node, canvas, out var panelRect))
+        var canvas = TooltipPositionPatch.CanvasOf(root.transform);
+        // The panel root is full-screen, so moving it never moves the picker buttons inside. The
+        // level / enchantment pickers are the concrete Selectable controls under the root; collect
+        // them and move those, not the root.
+        var controls = CollectControls(root);
+        if (controls.Count == 0)
         {
-            Probe("lock_variant_no_panel_rect");
+            Probe("lock_variant_no_controls");
+            return;
+        }
+
+        MetricsRect? bounds = null;
+        foreach (var rt in controls)
+        {
+            if (!TooltipPositionPatch.TryScreenRect(rt, canvas, out var r))
+                continue;
+            var m = ToRect(r);
+            if (!m.IsFinite)
+                continue;
+            bounds = bounds.HasValue ? Union(bounds.Value, m) : m;
+        }
+        if (!bounds.HasValue)
+        {
+            Probe("lock_variant_no_controls");
             return;
         }
 
         var screenWidth = (double)Screen.width;
         var screenHeight = (double)Screen.height;
         var edge = screenWidth * LockVariantMetrics.EdgeInsetFraction;
-        var panel = ToRect(panelRect);
-        var column = ToRect(columnRect);
 
-        var state = Track(node);
         var (dx, dy) = LockVariantMetrics.Place(
-            panel,
-            column,
+            bounds.Value,
+            ToRect(columnRect),
             IconRects(),
             screenWidth,
             screenHeight,
@@ -117,62 +131,62 @@ internal static class CardLockVariantDock
             edge
         );
 
-        var wanted = new Vector2((float)dx, (float)dy);
-        var moved = false;
-        if (wanted.sqrMagnitude >= MinUsefulPixels * MinUsefulPixels)
-        {
-            state.Offset = wanted;
-            state.Fixups = 0;
-            Write(node, state);
-            moved = true;
-        }
-        else if (state.Offset.sqrMagnitude > 0f)
-        {
-            // The column moved away from the panel: put it back rather than holding a stale shift.
-            state.Offset = Vector2.zero;
-            Write(node, state);
-        }
+        if (Math.Abs(dx) < MinUsefulPixels && Math.Abs(dy) < MinUsefulPixels)
+            return;
 
-        // Absolute writes are only as good as the units they assume (a scaled parent turns pixels
-        // into fraction of a unit), so the result is measured again and the leftover pushed.
-        if (moved
-            && state.Fixups < MaxFixups
-            && TooltipPositionPatch.TryScreenRect(node, canvas, out var after))
-        {
-            var residual = LockVariantMetrics.ResidualOverlap(
-                ToRect(after),
-                column,
-                LockVariantMetrics.Gap
-            );
-            if (residual > MinUsefulPixels)
-            {
-                state.Fixups++;
-                state.Offset = new Vector2(state.Offset.x + (float)residual, state.Offset.y);
-                Write(node, state);
-            }
-        }
+        foreach (var rt in controls)
+            ShiftNode(rt, (float)dx, (float)dy);
 
-        if (DumpNow(node.Pointer))
+        if (DumpNow(root.Pointer))
         {
-            DumpPanelHierarchy(node);
+            DumpPanelHierarchy(root);
             AndroidPatchHost.ReportProbeError(
                 "lock_variant_dock",
                 new System.InvalidOperationException(
-                    "panel="
-                        + Describe(panelRect)
+                    "bounds="
+                        + DescribeBounds(bounds.Value)
                         + " column="
                         + Describe(columnRect)
                         + " shift="
-                        + state.Offset.x.ToString("0.#", CultureInfo.InvariantCulture)
+                        + dx.ToString("0.#", CultureInfo.InvariantCulture)
                         + ","
-                        + state.Offset.y.ToString("0.#", CultureInfo.InvariantCulture)
+                        + dy.ToString("0.#", CultureInfo.InvariantCulture)
+                        + " controls="
+                        + controls.Count.ToString(CultureInfo.InvariantCulture)
                         + " icons="
                         + IconRects().Count.ToString(CultureInfo.InvariantCulture)
                         + " path="
-                        + Path(node)
+                        + Path(root)
                 )
             );
         }
+    }
+
+    /// <summary>
+    /// The concrete picker controls under the panel root: buttons, dropdowns and other Selectables.
+    /// These are what the player taps, so these are what have to move.
+    /// </summary>
+    private static List<RectTransform> CollectControls(RectTransform root)
+    {
+        var result = new List<RectTransform>(8);
+        try
+        {
+            var selectables = root.GetComponentsInChildren<Selectable>(true);
+            foreach (var selectable in selectables)
+            {
+                if (selectable == null || !selectable.gameObject.activeInHierarchy)
+                    continue;
+                var rt = selectable.GetComponent<RectTransform>();
+                if (rt == null)
+                    continue;
+                result.Add(rt);
+            }
+        }
+        catch (System.Exception)
+        {
+            // No controls this frame: the list stays empty and the caller reports it once.
+        }
+        return result;
     }
 
     /// <summary>
@@ -245,16 +259,17 @@ internal static class CardLockVariantDock
         return text.ToString();
     }
 
-    private static void Write(RectTransform node, Tracked state)
+    private static void ShiftNode(RectTransform node, float dx, float dy)
     {
+        TrackControl(node);
         var parent = node.parent;
         var scale = parent != null ? parent.lossyScale : Vector3.one;
         var sx = Mathf.Abs(scale.x) > 1e-5f ? scale.x : 1f;
         var sy = Mathf.Abs(scale.y) > 1e-5f ? scale.y : 1f;
-        node.localPosition = state.Home + new Vector3(state.Offset.x / sx, state.Offset.y / sy, 0f);
+        node.localPosition += new Vector3(dx / sx, dy / sy, 0f);
     }
 
-    private static Tracked Track(RectTransform node)
+    private static Tracked TrackControl(RectTransform node)
     {
         if (!_tracked.TryGetValue(node.Pointer, out var state))
         {
@@ -263,6 +278,25 @@ internal static class CardLockVariantDock
         }
         return state;
     }
+
+    private static MetricsRect Union(MetricsRect a, MetricsRect b) =>
+        new(
+            Math.Min(a.MinX, b.MinX),
+            Math.Min(a.MinY, b.MinY),
+            Math.Max(a.MaxX, b.MaxX),
+            Math.Max(a.MaxY, b.MaxY)
+        );
+
+    private static string DescribeBounds(MetricsRect rect) =>
+        "("
+        + rect.MinX.ToString("0", CultureInfo.InvariantCulture)
+        + ","
+        + rect.MinY.ToString("0", CultureInfo.InvariantCulture)
+        + " "
+        + rect.Width.ToString("0", CultureInfo.InvariantCulture)
+        + "x"
+        + rect.Height.ToString("0", CultureInfo.InvariantCulture)
+        + ")";
 
     /// <summary>
     /// True while a detail column is drawn on the left half of the screen. Measured, not read from the
