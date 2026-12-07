@@ -1,8 +1,10 @@
 #nullable enable
 using System.Globalization;
+using System.Text;
 using BazaarPlusPlus.Mobile.Previews;
 using Il2CppTheBazaar.UI.Tooltips;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace BazaarPlusPlus.Android.Patches;
 
@@ -152,6 +154,7 @@ internal static class CardLockVariantDock
 
         if (DumpNow(node.Pointer))
         {
+            DumpPanelHierarchy(node);
             AndroidPatchHost.ReportProbeError(
                 "lock_variant_dock",
                 new System.InvalidOperationException(
@@ -170,6 +173,76 @@ internal static class CardLockVariantDock
                 )
             );
         }
+    }
+
+    /// <summary>
+    /// Lists the panel's own node tree once, so the concrete picker row (the level / enchantment
+    /// buttons) can be found by name and anchor on the next build. The panel root itself measures
+    /// full-screen, so it is the inner selectables that have to move, not the root.
+    /// </summary>
+    private static void DumpPanelHierarchy(RectTransform root)
+    {
+        try
+        {
+            var canvas = TooltipPositionPatch.CanvasOf(root.transform);
+            var text = new StringBuilder("lock_variant_nodes root=").Append(root.name);
+            text.Append('\n').Append(PanelNodeLine(root, canvas));
+            var count = 0;
+            foreach (var node in root.GetComponentsInChildren<RectTransform>(true))
+            {
+                if (node == null || !node.gameObject.activeInHierarchy)
+                    continue;
+                if (count++ >= 48)
+                    break;
+                text.Append('\n').Append(PanelNodeLine(node, canvas));
+            }
+            AndroidPatchHost.ReportProbeError(
+                "lock_variant_nodes",
+                new System.InvalidOperationException(text.ToString())
+            );
+        }
+        catch (System.Exception)
+        {
+            // A hierarchy dump that fails is not worth reporting over the layout itself.
+        }
+    }
+
+    private static string PanelNodeLine(RectTransform node, Canvas? canvas)
+    {
+        var text = new StringBuilder(Path(node));
+        if (TooltipPositionPatch.TryScreenRect(node, canvas, out var rect))
+            text.Append(' ').Append(Describe(rect));
+        else
+            text.Append(" (no-rect)");
+        text.Append(" anchor=")
+            .Append(node.anchorMin.x.ToString("0.##", CultureInfo.InvariantCulture))
+            .Append(',')
+            .Append(node.anchorMin.y.ToString("0.##", CultureInfo.InvariantCulture))
+            .Append('~')
+            .Append(node.anchorMax.x.ToString("0.##", CultureInfo.InvariantCulture))
+            .Append(',')
+            .Append(node.anchorMax.y.ToString("0.##", CultureInfo.InvariantCulture));
+        text.Append(" pivot=")
+            .Append(node.pivot.x.ToString("0.##", CultureInfo.InvariantCulture))
+            .Append(',')
+            .Append(node.pivot.y.ToString("0.##", CultureInfo.InvariantCulture));
+        text.Append(" pos=")
+            .Append(node.localPosition.x.ToString("0", CultureInfo.InvariantCulture))
+            .Append(',')
+            .Append(node.localPosition.y.ToString("0", CultureInfo.InvariantCulture));
+        var selectable = node.GetComponent<Selectable>();
+        if (selectable != null)
+            text.Append(" selectable=").Append(selectable.GetIl2CppType().Name);
+        var button = node.GetComponent<Button>();
+        if (button != null)
+            text.Append(" button=yes");
+        var dropdown = node.GetComponent<TMP_Dropdown>();
+        if (dropdown != null)
+            text.Append(" dropdown=yes");
+        var image = node.GetComponent<Image>();
+        if (image != null)
+            text.Append(" img=").Append(image.sprite != null ? image.sprite.name : "no-sprite");
+        return text.ToString();
     }
 
     private static void Write(RectTransform node, Tracked state)

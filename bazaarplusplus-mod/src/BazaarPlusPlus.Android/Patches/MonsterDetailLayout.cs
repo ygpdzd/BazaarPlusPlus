@@ -34,18 +34,11 @@ namespace BazaarPlusPlus.Android.Patches;
 internal static class MonsterDetailLayout
 {
     private const float ScanInterval = 1f / 6f;
-    private const float SafeMarginFraction = 0.008f;
-    private const float MaxShiftFraction = 0.30f;
     private const float MinUsefulPixels = 1f;
-    private const int MaxFixups = 10;
     private const int MaxTreeNodes = 24;
 
-    /// <summary>
-    /// A board the game already fitted to the column would come back as "grow 1" and look unchanged.
-    /// The request is a bigger board, so a board that is already at the measured fill still gains a
-    /// little; 6% keeps it inside the column it just filled.
-    /// </summary>
-    private const float MinVisibleGrow = 1.06f;
+    /// <summary>Clear space left between the board's left edge and the detail column's right edge.</summary>
+    private const float ColumnClearGapPixels = 12f;
 
     /// <summary>The portrait is only shrunk when it is big enough to be the raised encounter's art.</summary>
     private const float MinPortraitWidthFraction = 0.22f;
@@ -69,6 +62,7 @@ internal static class MonsterDetailLayout
     private static readonly Dictionary<IntPtr, Tracked> Boards = new();
     private static readonly Dictionary<IntPtr, Tracked> Portraits = new();
     private static readonly Dictionary<IntPtr, float> _dumpedAt = new();
+    private static readonly Dictionary<IntPtr, float> _boardHomeMinX = new();
     private static readonly HashSet<IntPtr> Trees = new();
     private static readonly HashSet<string> Stages = new();
 
@@ -112,6 +106,7 @@ internal static class MonsterDetailLayout
     {
         Restore(Boards);
         Restore(Portraits);
+        _boardHomeMinX.Clear();
     }
 
     private static void Restore(Dictionary<IntPtr, Tracked> tracked)
@@ -309,70 +304,42 @@ internal static class MonsterDetailLayout
         }
 
         var state = Track(Boards, node);
-        // Grown against the column as measured on screen, so the ratio holds whatever local units the
-        // board's parent happens to use. A board the game already fitted comes back as 1 and gains
-        // the minimum step instead, because "already as wide as the column" still reads as "did not
-        // change" to the player who asked for a bigger board.
-        var grow = MonsterDetailMetrics.BoardGrow(boardRect.width, column.width);
-        if (grow <= 1.0001f && boardRect.width > Screen.width * 0.06f)
-            grow = MinVisibleGrow;
-        node.localScale = state.ScaleHome * grow;
-        state.AppliedScale = node.localScale;
-        state.Applied = true;
-
-        // Scaling changes the board's own footprint, so measure again before deciding the overhang.
-        if (grow > 1.0001f && !TooltipPositionPatch.TryScreenRect(node, canvas, out boardRect))
-        {
-            Probe("monster_no_board_measure");
-            return;
-        }
-
-        var minX = boardRect.xMin;
-        var maxX = boardRect.xMax;
-        // Only the graphics this board actually draws decide the overhang: the carpet carries the
-        // item sockets, and the health number sits beside it.
-        var carpet = board._carpetImage;
-        if (carpet != null && TooltipPositionPatch.TryScreenRect(carpet.rectTransform, canvas, out var carpetRect))
-        {
-            minX = Mathf.Min(minX, carpetRect.xMin);
-            maxX = Mathf.Max(maxX, carpetRect.xMax);
-        }
-        var health = board._healthText;
-        if (health != null && TooltipPositionPatch.TryScreenRect(health.rectTransform, canvas, out var healthRect))
-        {
-            minX = Mathf.Min(minX, healthRect.xMin);
-            maxX = Mathf.Max(maxX, healthRect.xMax);
-        }
-
-        var safeMin = Screen.width * SafeMarginFraction;
-        var needed = (float)MonsterDetailMetrics.ShiftIntoView(
-            minX,
-            maxX,
-            safeMin,
-            Screen.width - safeMin
+        // The board is the whole raised monster view (portrait + item board), which the game lays
+        // out full-screen (its native width equals the screen). The earlier "grow the board" step
+        // only blew the already-full-screen art past both screen edges and then, because the board
+        // ended up wider than the screen, the overhang correction declined to move at all -- which is
+        // exactly the "did not shift right" the player reported. The portrait shrink / roster grow
+        // are applied to the board's inner nodes once the hierarchy is known; here the board is only
+        // moved right until it clears the detail column, measured from its native rest position so
+        // the write does not feed its own result back in.
+        var homeMinX = HomeMinX(node, state, boardRect.xMin);
+        var shift = (float)MonsterDetailMetrics.ShiftToClearColumn(
+            homeMinX,
+            column.xMax,
+            ColumnClearGapPixels
         );
-        // The shift is capped against the column: one stray graphic hanging far outside the board
-        // must not drag the whole board across the panel.
-        var cap = Mathf.Max(0f, column.width * MaxShiftFraction);
-        var wanted = Mathf.Min(needed, cap);
-        if (wanted > MinUsefulPixels && state.Fixups < MaxFixups)
+        if (shift > MinUsefulPixels)
         {
             state.Fixups++;
-            ShiftRight(node, state, wanted);
+            ShiftRight(node, state, shift);
+            state.Applied = true;
         }
 
         if (DumpNow(node.Pointer))
         {
+            DumpBoardHierarchy(board);
             AndroidPatchHost.ReportProbeError(
                 "monster_detail",
                 new System.InvalidOperationException(
-                    "grow="
-                        + grow.ToString("0.###", CultureInfo.InvariantCulture)
-                        + " board="
+                    "board="
                         + Describe(boardRect)
                         + " column="
                         + Describe(column)
                         + " shift="
+                        + shift.ToString("0", CultureInfo.InvariantCulture)
+                        + " homeMinX="
+                        + homeMinX.ToString("0", CultureInfo.InvariantCulture)
+                        + " fixups="
                         + state.Fixups.ToString(CultureInfo.InvariantCulture)
                         + " canvas="
                         + (canvas != null ? canvas.name : "none")
@@ -382,6 +349,90 @@ internal static class MonsterDetailLayout
                 )
             );
         }
+    }
+
+    /// <summary>
+    /// The board's native rest position on the left, remembered the first time the board is seen so
+    /// that every later pass solves against the same baseline instead of against the already-moved
+    /// board (which would drive the shift back to zero frame by frame).
+    /// </summary>
+    private static float HomeMinX(RectTransform node, Tracked state, float currentMinX)
+    {
+        if (!state.Applied)
+        {
+            _boardHomeMinX[node.Pointer] = currentMinX;
+            return currentMinX;
+        }
+        return _boardHomeMinX.TryGetValue(node.Pointer, out var home) ? home : currentMinX;
+    }
+
+    /// <summary>
+    /// Lists the board's own node tree once, so the portrait (the large art the player wants smaller)
+    /// and the roster (the sockets/carpet/skill/health the player wants bigger) can be found by name
+    /// on the next build instead of guessed from screen geometry.
+    /// </summary>
+    private static void DumpBoardHierarchy(MonsterBoardTooltip board)
+    {
+        try
+        {
+            var canvas = TooltipPositionPatch.CanvasOf(board.transform);
+            var text = new StringBuilder("monster_board_nodes root=").Append(board.name);
+            var root = board.transform.TryCast<RectTransform>();
+            if (root != null)
+                text.Append('\n').Append(NodeLine(root, canvas, "root"));
+            var count = 0;
+            foreach (var node in board.GetComponentsInChildren<RectTransform>(true))
+            {
+                if (node == null || !node.gameObject.activeInHierarchy)
+                    continue;
+                if (count++ >= 48)
+                    break;
+                text.Append('\n').Append(NodeLine(node, canvas, null));
+            }
+            AndroidPatchHost.ReportProbeError(
+                "monster_board_nodes",
+                new System.InvalidOperationException(text.ToString())
+            );
+        }
+        catch (System.Exception)
+        {
+            // A hierarchy dump that fails is not worth reporting over the layout itself.
+        }
+    }
+
+    private static string NodeLine(RectTransform node, Canvas? canvas, string? tag)
+    {
+        var text = new StringBuilder();
+        if (tag != null)
+            text.Append('[').Append(tag).Append("] ");
+        text.Append(Path(node));
+        if (TooltipPositionPatch.TryScreenRect(node, canvas, out var rect))
+            text.Append(' ').Append(Describe(rect));
+        else
+            text.Append(" (no-rect)");
+        text.Append(" s=").Append(node.localScale.x.ToString("0.##", CultureInfo.InvariantCulture));
+        text.Append(" pos=")
+            .Append(node.localPosition.x.ToString("0", CultureInfo.InvariantCulture))
+            .Append(',')
+            .Append(node.localPosition.y.ToString("0", CultureInfo.InvariantCulture));
+        text.Append(" anchor=")
+            .Append(node.anchorMin.x.ToString("0.##", CultureInfo.InvariantCulture))
+            .Append(',')
+            .Append(node.anchorMax.x.ToString("0.##", CultureInfo.InvariantCulture));
+        var image = node.GetComponent<Image>();
+        if (image != null)
+        {
+            text.Append(" img=").Append(image.sprite != null ? image.sprite.name : "no-sprite");
+            text.Append(" color=").Append(image.color.ToString());
+        }
+        var rawImage = node.GetComponent<RawImage>();
+        if (rawImage != null)
+            text.Append(" rawimg=yes");
+        var canvasGroup = node.GetComponent<CanvasGroup>();
+        if (canvasGroup != null)
+            text.Append(" cg=")
+                .Append(canvasGroup.alpha.ToString("0.##", CultureInfo.InvariantCulture));
+        return text.ToString();
     }
 
     /// <summary>

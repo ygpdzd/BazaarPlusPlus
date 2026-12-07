@@ -75,5 +75,22 @@ internal static class MonsterDetailMetrics
         return Math.Min(needed, room);
     }
 
+    /// <summary>
+    /// How far a mirrored board has to move right so its left edge sits just clear of the detail
+    /// column, even when the board is wider than the screen. A board that already clears the column
+    /// reports zero, and one that overlaps it by a huge margin still gets the full positive shift:
+    /// "move the monster view right" is the request, not "only move it when it fits".
+    /// </summary>
+    /// <param name="boardMinX">The board's current left edge, in screen pixels.</param>
+    /// <param name="columnMaxX">The detail column's right edge, in the same pixels.</param>
+    /// <param name="gap">Clear space to leave between the board and the column.</param>
+    public static double ShiftToClearColumn(double boardMinX, double columnMaxX, double gap)
+    {
+        if (!Finite(boardMinX) || !Finite(columnMaxX) || !Finite(gap))
+            return 0;
+        var wanted = columnMaxX + gap - boardMinX;
+        return wanted > 0 ? wanted : 0;
+    }
+
     private static bool Finite(double value) => !double.IsNaN(value) && !double.IsInfinity(value);
 }
