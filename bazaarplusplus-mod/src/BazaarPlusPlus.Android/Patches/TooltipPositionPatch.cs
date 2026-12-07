@@ -409,6 +409,19 @@ internal static class TooltipPositionPatch
         if (!AndroidNativeHud.IsInspectingCard)
         {
             Probe("not_inspecting");
+            // Closing: the game re-places the column back on its native (right) edge and fades it
+            // out. Once this column was mirrored, writing that right edge back is exactly the
+            // "flashes to the right, then disappears" the player sees. Keep the solved left
+            // position while the node is still alive, so the panel fades out where the player put
+            // it; the close animation then has nothing to slide back.
+            if (dock.Left && dock.HomeKnown && node.gameObject.activeInHierarchy)
+            {
+                node.localPosition = dock.Home + dock.Offset;
+                // Hold the per-frame pass open through the close animation. AnyDockedLeft drops the
+                // column by itself once the node is destroyed.
+                ArmSettle();
+                return;
+            }
             dock.Left = false;
             return;
         }

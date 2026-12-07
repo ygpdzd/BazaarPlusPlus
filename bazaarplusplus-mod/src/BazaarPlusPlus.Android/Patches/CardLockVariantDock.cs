@@ -25,6 +25,15 @@ internal static class CardLockVariantDock
     /// <summary>Clear space left between the panel and the detail column it is moved out from under.</summary>
     private const float ColumnGapPixels = 10f;
 
+    /// <summary>
+    /// How long the panel may look absent, or look like no column is on the left, before its rows are
+    /// restored. Opening order is panel first, mirrored column second, so for the first frame or two
+    /// the column is not on the left yet; restoring on that instant put the rows back on the native
+    /// left edge for one frame and the next pass moved them out -- the "rows start at the far left and
+    /// jump" the player sees.
+    /// </summary>
+    private const float RestoreGraceSeconds = 0.4f;
+
     private sealed class Tracked
     {
         public RectTransform Node = null!;
@@ -50,6 +59,10 @@ internal static class CardLockVariantDock
     private static readonly Dictionary<IntPtr, RowTargets> _rows = new();
     private static int _errors;
 
+    // Grace-window bookkeeping. A miss on this instant is the open animation, not a close.
+    private static float _lastSeenAt;
+    private static float _lastOnLeftAt;
+
     /// <summary>Called from the tooltip late pass, after the game has placed both the card and the panel.</summary>
     public static void Tick()
     {
@@ -57,18 +70,26 @@ internal static class CardLockVariantDock
         {
             // No throttle: the pickers are moved on the very first frame and held there through the
             // open animation, so they appear at the shifted spot instead of sliding to it.
-            var panel = CardLockVariantPanel.Active;
+            var now = Time.unscaledTime;
+            var panel = FindPanel();
             var root = panel != null ? panel._panelRoot : null;
             if (root == null || !root.gameObject.activeInHierarchy)
             {
-                RestoreAll();
+                // Absent for a moment while the panel is still being instantiated is not a close.
+                if (now - _lastSeenAt > RestoreGraceSeconds)
+                    RestoreAll();
                 return;
             }
+            _lastSeenAt = now;
             if (!ColumnOnLeft(out var columnRect))
             {
-                RestoreAll();
+                // The column is mirrored a frame or two after the panel opens; restoring during that
+                // gap is what made the rows appear at the far left and then jump to the shifted spot.
+                if (now - _lastOnLeftAt > RestoreGraceSeconds)
+                    RestoreAll();
                 return;
             }
+            _lastOnLeftAt = now;
             Apply(root, columnRect);
         }
         catch (System.Exception exception)
@@ -156,6 +177,36 @@ internal static class CardLockVariantDock
                 )
             );
         }
+    }
+
+    /// <summary>
+    /// The open lock panel. <see cref="CardLockVariantPanel.Active"/> is the canonical handle, but the
+    /// panel sets it for itself only once it enables; the controller's lock container yields the same
+    /// panel a frame earlier, which is what lets the rows be moved before the player sees them on the
+    /// native left edge.
+    /// </summary>
+    private static CardLockVariantPanel? FindPanel()
+    {
+        var active = CardLockVariantPanel.Active;
+        if (active != null)
+            return active;
+        foreach (var controller in Controllers())
+        {
+            try
+            {
+                var container = controller != null ? controller.LockModeContainer : null;
+                if (container == null)
+                    continue;
+                var panel = container.GetComponent<CardLockVariantPanel>();
+                if (panel != null)
+                    return panel;
+            }
+            catch (System.Exception)
+            {
+                // A controller without a readable lock container simply has no panel.
+            }
+        }
+        return null;
     }
 
     /// <summary>
