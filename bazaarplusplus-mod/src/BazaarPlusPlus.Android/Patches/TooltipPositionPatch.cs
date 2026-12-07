@@ -1,4 +1,5 @@
 #nullable enable
+using BazaarPlusPlus.Android.GameInterop;
 using BazaarPlusPlus.Mobile.Previews;
 using HarmonyLib;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
@@ -398,6 +399,16 @@ internal static class TooltipPositionPatch
             Restore(dock, node);
             return;
         }
+        // While the game is loading (or between scenes) it parks the tooltip off-screen and the
+        // native placement that parks it also lands here. Mirroring a parked panel would drag the
+        // hidden panel into view -- the "card info bar appears at ~90% load" bug. Once the scene has
+        // settled, that same parked panel is the real detail column and DockLeft slides it onto the
+        // left edge on purpose.
+        if (AndroidNativeHud.IsChangingScene)
+        {
+            dock.Left = false;
+            return;
+        }
         DockLeft(dock, node, canvas, nativePlacement);
     }
 
@@ -445,15 +456,6 @@ internal static class TooltipPositionPatch
         if (!Measure(node, canvas, dock.Home, out var homeRect))
         {
             Probe("no_home_rect");
-            return;
-        }
-        // The game hides a tooltip by parking it off-screen: the lock-mode panel is preloaded at
-        // x=2500 while the game is still loading, and the native placement that parks it also lands
-        // here. Mirroring a parked panel would drag the hidden panel into view -- the "card info bar
-        // appears at ~90% load" bug. Leave anything parked off-screen parked.
-        if (homeRect.xMin >= Screen.width - 1f || homeRect.xMax <= 1f)
-        {
-            dock.Left = false;
             return;
         }
         // Already on the left half: the game placed it there itself, nothing to mirror.

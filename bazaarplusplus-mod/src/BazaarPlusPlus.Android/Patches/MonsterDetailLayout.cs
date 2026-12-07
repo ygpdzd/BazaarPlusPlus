@@ -161,6 +161,14 @@ internal static class MonsterDetailLayout
         board = null!;
         var screenWidth = (float)Screen.width;
 
+        // The roster only rebalances while a detail column is actually docked on the left. The
+        // board's own content is natively laid out on the left half even when the column is on the
+        // right (or parked off-screen while loading), so scanning for "a board on the left half"
+        // alone would shift it every frame for no reason -- the "roster jumps right while the info
+        // bar is not on the left" misalignment. The tooltip dock is the one true source of that.
+        if (!TooltipPositionPatch.AnyDockedLeft())
+            return false;
+
         // Route one: the controller that owns a column on the left half, and the board it names.
         foreach (var candidate in Controllers())
         {
