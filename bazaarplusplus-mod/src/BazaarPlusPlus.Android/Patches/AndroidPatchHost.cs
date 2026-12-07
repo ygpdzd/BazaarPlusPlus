@@ -12,7 +12,7 @@ namespace BazaarPlusPlus.Android.Patches;
 
 internal static class AndroidPatchHost
 {
-    private const int LoggedProbeErrors = 5;
+    private const int LoggedProbeErrors = 80;
 
     // Key by IL2CPP class pointer to avoid resolving type names on every message.
     private static readonly ConcurrentDictionary<IntPtr, long> MessageCounts = new();
