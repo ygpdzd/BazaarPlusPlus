@@ -189,38 +189,6 @@ public sealed class TouchTooltipPositionTests
     }
 
     [Fact]
-    public void VisibleInset_pushes_a_cut_off_column_back_in_by_the_overhang()
-    {
-        // The cooldown ring and the frame edge hang 12px left of the column: a flush mirror loses
-        // them, so the column comes back in by exactly that much.
-        Assert.Equal(12.5, TouchTooltipPosition.VisibleInset(12.5, ScreenWidth, 0.12), 3);
-    }
-
-    [Fact]
-    public void VisibleInset_ignores_a_column_that_is_fully_on_screen()
-    {
-        Assert.Equal(0, TouchTooltipPosition.VisibleInset(0.4, ScreenWidth, 0.12), 3);
-        Assert.Equal(0, TouchTooltipPosition.VisibleInset(-30, ScreenWidth, 0.12), 3);
-    }
-
-    [Fact]
-    public void VisibleInset_never_drags_the_column_into_the_middle()
-    {
-        // One unrelated graphic hanging far outside the column must not move the whole panel.
-        var inset = TouchTooltipPosition.VisibleInset(4000, ScreenWidth, 0.12);
-
-        Assert.Equal(ScreenWidth * 0.12, inset, 3);
-    }
-
-    [Fact]
-    public void VisibleInset_is_zero_without_a_screen_or_a_budget()
-    {
-        Assert.Equal(0, TouchTooltipPosition.VisibleInset(20, 0, 0.12), 3);
-        Assert.Equal(0, TouchTooltipPosition.VisibleInset(20, ScreenWidth, 0), 3);
-        Assert.Equal(0, TouchTooltipPosition.VisibleInset(double.NaN, ScreenWidth, 0.12), 3);
-    }
-
-    [Fact]
     public void DockInsetPixels_uses_the_measured_overhang_when_it_beats_the_floor()
     {
         // A ring hanging 30px out on a 1080 wide screen: the floor (21.6) is smaller, so the

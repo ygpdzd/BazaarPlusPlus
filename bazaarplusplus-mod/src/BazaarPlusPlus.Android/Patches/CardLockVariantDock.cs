@@ -1,7 +1,6 @@
 #nullable enable
 using System.Globalization;
 using System.Text;
-using BazaarPlusPlus.Mobile.Previews;
 using Il2CppTheBazaar.UI.Tooltips;
 using UnityEngine;
 using UnityEngine.UI;
@@ -15,8 +14,7 @@ namespace BazaarPlusPlus.Android.Patches;
 /// A long press raises the card and opens the detail column plus <see cref="CardLockVariantPanel"/>.
 /// The game puts that panel on the left, which is free space while the column is on the right; once
 /// BPP mirrors the column to the left edge the two stack on top of each other and the pickers cannot
-/// be tapped. The panel is moved to the clear side of the column, kept inside the screen border, and
-/// pushed off BPP's own touch icons when it would otherwise cover them.
+/// be tapped. The panel is moved right until it clears the column.
 /// Every write is absolute from the position the panel had when it opened, and it is restored as soon
 /// as the column is no longer on the left.
 /// </remarks>
@@ -24,8 +22,9 @@ internal static class CardLockVariantDock
 {
     private const float ScanInterval = 1f / 8f;
     private const float MinUsefulPixels = 1.5f;
-    private const float MinIconPixels = 6f;
-    private const int MaxIcons = 12;
+
+    /// <summary>Clear space left between the panel and the detail column it is moved out from under.</summary>
+    private const float ColumnGapPixels = 10f;
 
     private sealed class Tracked
     {
@@ -123,7 +122,7 @@ internal static class CardLockVariantDock
 
         // Move the whole row right until its left edge clears the column, measured against the current
         // edge so a row already clear reports zero and never drifts.
-        var targetMinX = columnRect.xMax + (float)LockVariantMetrics.Gap;
+        var targetMinX = columnRect.xMax + ColumnGapPixels;
         var delta = targetMinX - minX;
         if (Math.Abs(delta) < MinUsefulPixels)
             return;
@@ -145,8 +144,6 @@ internal static class CardLockVariantDock
                         + delta.ToString("0.#", CultureInfo.InvariantCulture)
                         + ",0 targets="
                         + targets.Count.ToString(CultureInfo.InvariantCulture)
-                        + " icons="
-                        + IconRects().Count.ToString(CultureInfo.InvariantCulture)
                         + " path="
                         + Path(root)
                 )
@@ -346,48 +343,6 @@ internal static class CardLockVariantDock
         }
         return list;
     }
-
-    /// <summary>
-    /// BPP's own touch icons live on their own overlay canvas above the game's UI, so the panel would
-    /// cover them even when it clears the column.
-    /// </summary>
-    private static List<MetricsRect> IconRects()
-    {
-        var result = new List<MetricsRect>(MaxIcons);
-        try
-        {
-            var canvases = UnityEngine.Object.FindObjectsByType<Canvas>(
-                FindObjectsInactive.Exclude,
-                FindObjectsSortMode.None
-            );
-            foreach (var canvas in canvases)
-            {
-                if (canvas == null || !canvas.name.StartsWith("BPP.TouchHud", StringComparison.Ordinal))
-                    continue;
-                var rects = canvas.GetComponentsInChildren<RectTransform>(true);
-                foreach (var rect in rects)
-                {
-                    if (rect == null || !rect.gameObject.activeInHierarchy)
-                        continue;
-                    if (!TooltipPositionPatch.TryScreenRect(rect, canvas, out var bounds))
-                        continue;
-                    if (bounds.width < MinIconPixels || bounds.height < MinIconPixels)
-                        continue;
-                    result.Add(ToRect(bounds));
-                    if (result.Count >= MaxIcons)
-                        return result;
-                }
-            }
-        }
-        catch (System.Exception)
-        {
-            // No overlay canvas in this frame: the column shift alone still applies.
-        }
-        return result;
-    }
-
-    private static MetricsRect ToRect(Rect rect) =>
-        new(rect.xMin, rect.yMin, rect.xMax, rect.yMax);
 
     private static string Describe(Rect rect) =>
         "("

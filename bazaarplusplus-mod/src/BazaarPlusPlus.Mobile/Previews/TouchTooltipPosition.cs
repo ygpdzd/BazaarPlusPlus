@@ -184,33 +184,6 @@ internal static class TouchTooltipPosition
     private static bool Finite(double value) => !double.IsNaN(value) && !double.IsInfinity(value);
 
     /// <summary>
-    /// How far a mirrored column has to be pushed back towards the middle so none of its own
-    /// drawing is cut off by the left border. The mirrored margin is the native one, which is often
-    /// zero, and the panel draws a little past its own frame -- the item cooldown ring and the frame
-    /// edge stick out to the left -- so a strictly flush column loses that part of the card.
-    /// </summary>
-    /// <param name="overflowPixels">
-    /// How many pixels of the column currently sit left of the screen edge, in screen pixels.
-    /// </param>
-    /// <param name="screenWidth">Screen width in the same pixels.</param>
-    /// <param name="maxFraction">
-    /// The most the column may be pushed, as a fraction of the screen width: an unrelated graphic
-    /// that hangs far outside the column must not drag the whole panel into the middle.
-    /// </param>
-    public static double VisibleInset(
-        double overflowPixels,
-        double screenWidth,
-        double maxFraction
-    )
-    {
-        if (!Finite(overflowPixels) || !Finite(screenWidth) || !Finite(maxFraction))
-            return 0;
-        if (screenWidth <= 0 || maxFraction <= 0 || overflowPixels <= 0.5)
-            return 0;
-        return Math.Min(overflowPixels, screenWidth * maxFraction);
-    }
-
-    /// <summary>
     /// How far a mirrored column is pushed back inside the left border.
     /// </summary>
     /// <remarks>
