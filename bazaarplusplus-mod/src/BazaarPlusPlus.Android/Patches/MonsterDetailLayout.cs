@@ -1,8 +1,6 @@
 #nullable enable
 using System.Globalization;
 using System.Text;
-using BazaarPlusPlus.Mobile.Previews;
-using Il2CppTheBazaar.UI;
 using Il2CppTheBazaar.UI.Tooltips;
 using UnityEngine;
 using UnityEngine.UI;
@@ -35,7 +33,6 @@ internal static class MonsterDetailLayout
 {
     private const float ScanInterval = 1f / 6f;
     private const float MinUsefulPixels = 1f;
-    private const int MaxTreeNodes = 24;
 
     /// <summary>
     /// How long the docked detail may go missing before the layout is restored. The tooltip animates
@@ -49,43 +46,21 @@ internal static class MonsterDetailLayout
     /// <summary>Clear space left between the board's left edge and the detail column's right edge.</summary>
     private const float ColumnClearGapPixels = 12f;
 
-    /// <summary>The portrait is only shrunk when it is big enough to be the raised encounter's art.</summary>
-    private const float MinPortraitWidthFraction = 0.22f;
-    private const float MinPortraitHeightFraction = 0.20f;
-
-    /// <summary>
-    /// The monster portrait ("头像") node keeps this share of its native scale. The game draws it at
-    /// scale 2 (100px on screen); the player asked for a smaller portrait, so it is drawn at 0.7 of
-    /// that (scale 1.4, 70px). Applied around the node's own pivot, so its centre stays put.
-    /// </summary>
-    private const float PortraitTargetScale = 0.7f;
-
-    /// <summary>
-    /// The roster ("阵容") node grows by this multiple of its native scale. The carpet carries the ten
-    /// item sockets; scaling the carpet scales its children too, so the whole grid grows together.
-    /// </summary>
-    private const float RosterTargetScale = 1.25f;
-
     private sealed class Tracked
     {
         public RectTransform Node = null!;
-        public Vector3 ScaleHome;
         public Vector3 PositionHome;
 
         // What this pass last wrote. A node whose current value differs from it was moved by the
         // game since (the column was re-laid out), so that value becomes the new rest position
         // instead of being treated as our own offset.
-        public Vector3 AppliedScale;
         public Vector3 AppliedPosition;
         public bool Applied;
         public int Fixups;
     }
 
     private static readonly Dictionary<IntPtr, Tracked> Boards = new();
-    private static readonly Dictionary<IntPtr, Tracked> Portraits = new();
-    private static readonly Dictionary<IntPtr, Tracked> Scalings = new();
     private static readonly Dictionary<IntPtr, float> _dumpedAt = new();
-    private static readonly HashSet<IntPtr> Trees = new();
     private static readonly HashSet<string> Stages = new();
 
     private static float _nextScan;
@@ -106,7 +81,7 @@ internal static class MonsterDetailLayout
                 return;
             _nextScan = now + ScanInterval;
 
-            if (!FindDockedLeft(out var controller, out var column, out var board))
+            if (!FindDockedLeft(out _, out var column, out var board))
             {
                 // A one- or two-frame miss while the tooltip animates is not a close: hold the layout
                 // and only restore once the detail has stayed gone for the grace window.
@@ -117,11 +92,6 @@ internal static class MonsterDetailLayout
 
             _lastDockedAt = now;
             ApplyBoard(board, column);
-            // The portrait is shrunk on its own evidence: while the detail column is on the left, the
-            // raised encounter's art is the block that eats the height the item board needs. It does
-            // not depend on the controller's lock flag, which is a state of the tooltip rather than
-            // of this layout and is exactly the kind of extra condition that makes a fix look dead.
-            ApplyPortrait(controller);
         }
         catch (System.Exception exception)
         {
@@ -151,8 +121,6 @@ internal static class MonsterDetailLayout
             );
         }
         Restore(Boards);
-        Restore(Portraits);
-        Restore(Scalings);
     }
 
     private static void Restore(Dictionary<IntPtr, Tracked> tracked)
@@ -163,7 +131,6 @@ internal static class MonsterDetailLayout
             {
                 if (state.Node == null)
                     continue;
-                state.Node.localScale = state.ScaleHome;
                 state.Node.localPosition = state.PositionHome;
                 state.Applied = false;
                 state.Fixups = 0;
@@ -364,9 +331,6 @@ internal static class MonsterDetailLayout
         }
 
         var state = Track(Boards, content);
-        // Scale the portrait down and the roster up before measuring, so the move below solves against
-        // the scaled content (a grown carpet shifts the left edge and the move re-corrects it).
-        ApplyScaling(board, content, canvas);
         // Measure the content's left edge (sockets / carpet), not the full-screen root's, then move
         // the content by exactly the amount that puts that edge clear of the column. Incremental and
         // self-stabilising: once the content clears the column the delta is zero and the write stops,
@@ -485,79 +449,6 @@ internal static class MonsterDetailLayout
     }
 
     /// <summary>
-    /// Scales the portrait down and the roster up. Both are absolute writes (home scale times a fixed
-    /// factor) so they hold steady across frames, unlike the incremental position shift; the game's
-    /// own re-layout is detected by <see cref="Track"/> and re-applied on top of it.
-    /// </summary>
-    private static void ApplyScaling(MonsterBoardTooltip board, RectTransform content, Canvas? canvas)
-    {
-        // The portrait. It lives under MainSize as a "CardPosition" node; the interop surface does not
-        // expose a portrait field, so it is found by name.
-        var portrait = FindChild(content, "CardPosition");
-        if (portrait != null)
-        {
-            var state = Track(Scalings, portrait);
-            portrait.localScale = state.ScaleHome * PortraitTargetScale;
-            state.AppliedScale = portrait.localScale;
-            state.Applied = true;
-        }
-        else
-        {
-            Probe("monster_no_portrait_node");
-        }
-
-        // The roster. Scaling the carpet scales its socket children too, so the whole grid grows.
-        var carpet = board._carpetImage;
-        if (carpet != null && carpet.rectTransform != null)
-        {
-            var node = carpet.rectTransform;
-            var state = Track(Scalings, node);
-            node.localScale = state.ScaleHome * RosterTargetScale;
-            state.AppliedScale = node.localScale;
-            state.Applied = true;
-        }
-
-        if (DumpNow(content.Pointer))
-        {
-            var text = new StringBuilder("monster_scale");
-            if (portrait != null)
-                text.Append(" portrait=").Append(ScaleLine(portrait, canvas));
-            if (carpet != null && carpet.rectTransform != null)
-                text.Append(" carpet=").Append(ScaleLine(carpet.rectTransform, canvas));
-            AndroidPatchHost.ReportProbeError(
-                "monster_scale",
-                new System.InvalidOperationException(text.ToString())
-            );
-        }
-    }
-
-    private static string ScaleLine(RectTransform node, Canvas? canvas)
-    {
-        var text = new StringBuilder(Path(node));
-        text.Append(" s=").Append(node.localScale.x.ToString("0.##", CultureInfo.InvariantCulture));
-        if (TooltipPositionPatch.TryScreenRect(node, canvas, out var rect))
-            text.Append(' ').Append(Describe(rect));
-        return text.ToString();
-    }
-
-    private static RectTransform? FindChild(RectTransform root, string name)
-    {
-        try
-        {
-            foreach (var node in root.GetComponentsInChildren<RectTransform>(true))
-            {
-                if (node != null && node.name == name)
-                    return node;
-            }
-        }
-        catch (System.Exception)
-        {
-            // An unreadable tree keeps the portrait unfound this frame.
-        }
-        return null;
-    }
-
-    /// <summary>
     /// Lists the board's own node tree once, so the portrait (the large art the player wants smaller)
     /// and the roster (the sockets/carpet/skill/health the player wants bigger) can be found by name
     /// on the next build instead of guessed from screen geometry.
@@ -626,143 +517,6 @@ internal static class MonsterDetailLayout
         return text.ToString();
     }
 
-    /// <summary>
-    /// Grows the raised encounter's portrait down: it is the block that eats the height the item
-    /// board needs, and it only exists while the card is held up.
-    /// </summary>
-    private static void ApplyPortrait(CardTooltipController? controller)
-    {
-        CardPreviewEncounter[]? previews;
-        try
-        {
-            previews = UnityEngine.Object.FindObjectsByType<CardPreviewEncounter>(
-                FindObjectsInactive.Exclude,
-                FindObjectsSortMode.None
-            );
-        }
-        catch (System.Exception)
-        {
-            Probe("monster_no_preview_api");
-            if (controller != null)
-                DumpTree(controller);
-            return;
-        }
-        if (previews == null || previews.Length == 0)
-        {
-            Probe("monster_no_preview");
-            if (controller != null)
-                DumpTree(controller);
-            return;
-        }
-
-        var applied = false;
-        foreach (var preview in previews)
-        {
-            try
-            {
-                if (preview == null || preview._portraitImage == null)
-                    continue;
-                var node = preview._rectTransform;
-                if (node == null || !node.gameObject.activeInHierarchy)
-                    continue;
-                var canvas = TooltipPositionPatch.CanvasOf(node.transform);
-                if (!TooltipPositionPatch.TryScreenRect(node, canvas, out var rect))
-                    continue;
-                // Only the raised encounter's art is that big; card thumbnails in a hand or a shelf
-                // are not, and shrinking those would be a different, unwanted change.
-                if (rect.width < Screen.width * MinPortraitWidthFraction)
-                    continue;
-                if (rect.height < Screen.height * MinPortraitHeightFraction)
-                    continue;
-                var state = Track(Portraits, node);
-                node.localScale = state.ScaleHome * MonsterDetailMetrics.PortraitScale;
-                state.AppliedScale = node.localScale;
-                state.Applied = true;
-                applied = true;
-                if (DumpNow(node.Pointer))
-                {
-                    var portraitImage = preview._portraitImage;
-                    var portraitRect = "none";
-                    if (portraitImage != null && portraitImage.rectTransform != null)
-                    {
-                        if (TooltipPositionPatch.TryScreenRect(portraitImage.rectTransform, canvas, out var pr))
-                            portraitRect = Describe(pr)
-                                + "s="
-                                + portraitImage.rectTransform.localScale.x.ToString(
-                                    "0.##",
-                                    CultureInfo.InvariantCulture
-                                );
-                    }
-                    AndroidPatchHost.ReportProbeError(
-                        "monster_portrait",
-                        new System.InvalidOperationException(
-                            "scale="
-                                + MonsterDetailMetrics.PortraitScale.ToString("0.###", CultureInfo.InvariantCulture)
-                                + " preview="
-                                + Describe(rect)
-                                + " portrait="
-                                + portraitRect
-                                + " path="
-                                + Path(node)
-                        )
-                    );
-                }
-            }
-            catch (System.Exception)
-            {
-                // A preview torn down between frames is not the raised one.
-            }
-        }
-        if (!applied)
-        {
-            Probe("monster_no_preview");
-            if (controller != null)
-                DumpTree(controller);
-        }
-    }
-
-    /// <summary>
-    /// Lists the large nodes of the open column once per column. This is what says where the portrait
-    /// and the board really live when the names above do not match this build.
-    /// </summary>
-    private static void DumpTree(CardTooltipController controller)
-    {
-        try
-        {
-            var root = controller.rectTransform;
-            if (root == null || !Trees.Add(root.Pointer))
-                return;
-            var canvas = TooltipPositionPatch.CanvasOf(root.transform);
-            var text = new StringBuilder("monster_tree root=").Append(root.name);
-            var count = 0;
-            foreach (var node in root.GetComponentsInChildren<RectTransform>(true))
-            {
-                if (node == null || !node.gameObject.activeInHierarchy)
-                    continue;
-                if (!TooltipPositionPatch.TryScreenRect(node, canvas, out var rect))
-                    continue;
-                if (rect.width < Screen.width * 0.08f)
-                    continue;
-                text.Append("\n ")
-                    .Append(Path(node))
-                    .Append(' ')
-                    .Append(Describe(rect))
-                    .Append(" s=")
-                    .Append(node.localScale.x.ToString("0.##", CultureInfo.InvariantCulture));
-                if (++count >= MaxTreeNodes)
-                    break;
-            }
-            AndroidPatchHost.ReportProbeError(
-                "monster_tree",
-                new System.InvalidOperationException(text.ToString())
-            );
-        }
-        catch (System.Exception)
-        {
-            // A dump that fails is not worth reporting over the layout itself.
-        }
-    }
-
     private static Tracked Track(Dictionary<IntPtr, Tracked> tracked, RectTransform node)
     {
         if (!tracked.TryGetValue(node.Pointer, out var state))
@@ -770,9 +524,7 @@ internal static class MonsterDetailLayout
             state = new Tracked
             {
                 Node = node,
-                ScaleHome = node.localScale,
                 PositionHome = node.localPosition,
-                AppliedScale = node.localScale,
                 AppliedPosition = node.localPosition,
             };
             tracked[node.Pointer] = state;
@@ -786,11 +538,6 @@ internal static class MonsterDetailLayout
             {
                 state.PositionHome = node.localPosition;
                 state.AppliedPosition = node.localPosition;
-            }
-            if (state.Applied && (node.localScale - state.AppliedScale).sqrMagnitude > 1e-6f)
-            {
-                state.ScaleHome = node.localScale;
-                state.AppliedScale = node.localScale;
             }
         }
         catch (System.Exception)

@@ -447,6 +447,15 @@ internal static class TooltipPositionPatch
             Probe("no_home_rect");
             return;
         }
+        // The game hides a tooltip by parking it off-screen: the lock-mode panel is preloaded at
+        // x=2500 while the game is still loading, and the native placement that parks it also lands
+        // here. Mirroring a parked panel would drag the hidden panel into view -- the "card info bar
+        // appears at ~90% load" bug. Leave anything parked off-screen parked.
+        if (homeRect.xMin >= Screen.width - 1f || homeRect.xMax <= 1f)
+        {
+            dock.Left = false;
+            return;
+        }
         // Already on the left half: the game placed it there itself, nothing to mirror.
         if (homeRect.center.x <= Screen.width * 0.5f)
         {
