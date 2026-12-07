@@ -291,38 +291,46 @@ internal static class MonsterDetailLayout
 
     private static void ApplyBoard(MonsterBoardTooltip board, Rect column)
     {
-        var node = board.transform.TryCast<RectTransform>();
-        if (node == null)
+        var boardNode = board.transform.TryCast<RectTransform>();
+        if (boardNode == null)
         {
             Probe("monster_no_board_rect");
             return;
         }
-        var canvas = TooltipPositionPatch.CanvasOf(node.transform);
-        if (!TooltipPositionPatch.TryScreenRect(node, canvas, out var boardRect))
+        var canvas = TooltipPositionPatch.CanvasOf(boardNode.transform);
+        if (!TooltipPositionPatch.TryScreenRect(boardNode, canvas, out var boardRect))
         {
             Probe("monster_no_board_measure");
             return;
         }
 
-        var state = Track(Boards, node);
-        // The board root is full-screen; its own xMin sits off-screen (negative), so shifting by
-        // that drove the roster far past the right edge. Measure the left edge of the content the
-        // player calls the "阵容" (sockets / carpet / skill / health) and move the board by exactly
-        // the amount that clears that content of the column. The move is incremental against the
-        // content measured this frame, so it is self-stabilising: once the content clears the column
-        // the delta is zero and the write stops, and if the game snaps the board back the next pass
-        // measures the larger delta and corrects again.
+        // The board root is full-screen (its own edge is off-screen and its anchors stretch it), so
+        // moving it never moves the art inside. The content the player sees (portrait + sockets +
+        // health) hangs under a single "MainSize" node; move that instead, so the whole monster view
+        // comes along.
+        var content = ContentRoot(board, boardNode);
+        if (content == null)
+        {
+            Probe("monster_no_content_root");
+            return;
+        }
+
+        var state = Track(Boards, content);
+        // Measure the content's left edge (sockets / carpet), not the full-screen root's, then move
+        // the content by exactly the amount that puts that edge clear of the column. Incremental and
+        // self-stabilising: once the content clears the column the delta is zero and the write stops,
+        // and if the game snaps the content back the next pass re-measures and corrects again.
         var contentMinX = ContentMinX(board, canvas, boardRect.xMin);
         var targetMinX = column.xMax + ColumnClearGapPixels;
         var delta = targetMinX - contentMinX;
         if (Mathf.Abs(delta) > MinUsefulPixels)
         {
             state.Fixups++;
-            ShiftBy(node, state, delta);
+            ShiftBy(content, state, delta);
             state.Applied = true;
         }
 
-        if (DumpNow(node.Pointer))
+        if (DumpNow(boardNode.Pointer))
         {
             DumpBoardHierarchy(board);
             AndroidPatchHost.ReportProbeError(
@@ -336,12 +344,14 @@ internal static class MonsterDetailLayout
                         + delta.ToString("0", CultureInfo.InvariantCulture)
                         + " contentMinX="
                         + contentMinX.ToString("0", CultureInfo.InvariantCulture)
+                        + " contentPath="
+                        + Path(content)
                         + " fixups="
                         + state.Fixups.ToString(CultureInfo.InvariantCulture)
                         + " canvas="
                         + (canvas != null ? canvas.name : "none")
                         + " path="
-                        + Path(node)
+                        + Path(boardNode)
                         + SocketsDescribe(board)
                 )
             );
@@ -355,7 +365,12 @@ internal static class MonsterDetailLayout
     /// </summary>
     private static float ContentMinX(MonsterBoardTooltip board, Canvas? canvas, float fallback)
     {
-        var min = fallback;
+        // The board root is full-screen with an off-screen left edge, so it must not seed the minimum:
+        // seeded with the root's edge, every socket and the carpet read larger and the content edge is
+        // never returned. Seed with +inf so the first real measurement wins, and only fall back when
+        // nothing measured at all.
+        var min = float.MaxValue;
+        var found = false;
         try
         {
             var sockets = board._sockets;
@@ -366,21 +381,56 @@ internal static class MonsterDetailLayout
                     if (socket == null)
                         continue;
                     if (TooltipPositionPatch.TryScreenRect(socket, canvas, out var r))
+                    {
                         min = Mathf.Min(min, r.xMin);
+                        found = true;
+                    }
                 }
             }
             var carpet = board._carpetImage;
             if (carpet != null && carpet.rectTransform != null)
             {
                 if (TooltipPositionPatch.TryScreenRect(carpet.rectTransform, canvas, out var cr))
+                {
                     min = Mathf.Min(min, cr.xMin);
+                    found = true;
+                }
             }
         }
         catch (System.Exception)
         {
             // An unreadable part falls back to the board edge.
         }
-        return min;
+        return found ? min : fallback;
+    }
+
+    /// <summary>
+    /// The single node under the full-screen board root that carries the visible content (the portrait,
+    /// the sockets, the health bar). Moving the board root itself does nothing because it is a
+    /// full-screen stretch anchor; moving this node carries the whole monster view.
+    /// </summary>
+    private static RectTransform? ContentRoot(MonsterBoardTooltip board, RectTransform boardNode)
+    {
+        try
+        {
+            var carpet = board._carpetImage;
+            if (carpet != null && carpet.rectTransform != null && carpet.rectTransform.parent != null)
+            {
+                var parent = carpet.rectTransform.parent.TryCast<RectTransform>();
+                if (parent != null)
+                    return parent;
+            }
+            foreach (var node in boardNode.GetComponentsInChildren<RectTransform>(true))
+            {
+                if (node != null && node.name == "MainSize")
+                    return node;
+            }
+        }
+        catch (System.Exception)
+        {
+            // An unreadable board keeps whatever the caller measured.
+        }
+        return null;
     }
 
     /// <summary>

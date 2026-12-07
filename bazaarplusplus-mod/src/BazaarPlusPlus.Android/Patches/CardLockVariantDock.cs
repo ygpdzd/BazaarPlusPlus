@@ -91,51 +91,45 @@ internal static class CardLockVariantDock
     private static void Apply(RectTransform root, Rect columnRect)
     {
         var canvas = TooltipPositionPatch.CanvasOf(root.transform);
-        // The panel root is full-screen, so moving it never moves the picker buttons inside. The
-        // level / enchantment pickers are the concrete Selectable controls under the root; collect
-        // them and move those, not the root.
-        var controls = CollectControls(root);
-        if (controls.Count == 0)
+        // The pickers are concrete named rows under the root: each "Group" holds a label plus its
+        // dropdown, and the reset button sits beside them. Move those rows together so the text moves
+        // with its control. Collecting every Selectable instead pulled in the full-screen blocker and
+        // the dropdown list items, which made the bounds full-screen and the shift drift a little more
+        // right on every selection.
+        var targets = new List<RectTransform>(3);
+        AddNamed(root, "TierGroup", targets);
+        AddNamed(root, "EnchantmentGroup", targets);
+        AddNamed(root, "ResetButton", targets);
+        if (targets.Count == 0)
         {
             Probe("lock_variant_no_controls");
             return;
         }
 
-        MetricsRect? bounds = null;
-        foreach (var rt in controls)
+        var minX = float.MaxValue;
+        var measured = false;
+        foreach (var rt in targets)
         {
             if (!TooltipPositionPatch.TryScreenRect(rt, canvas, out var r))
                 continue;
-            var m = ToRect(r);
-            if (!m.IsFinite)
-                continue;
-            bounds = bounds.HasValue ? Union(bounds.Value, m) : m;
+            minX = Mathf.Min(minX, r.xMin);
+            measured = true;
         }
-        if (!bounds.HasValue)
+        if (!measured)
         {
             Probe("lock_variant_no_controls");
             return;
         }
 
-        var screenWidth = (double)Screen.width;
-        var screenHeight = (double)Screen.height;
-        var edge = screenWidth * LockVariantMetrics.EdgeInsetFraction;
-
-        var (dx, dy) = LockVariantMetrics.Place(
-            bounds.Value,
-            ToRect(columnRect),
-            IconRects(),
-            screenWidth,
-            screenHeight,
-            LockVariantMetrics.Gap,
-            edge
-        );
-
-        if (Math.Abs(dx) < MinUsefulPixels && Math.Abs(dy) < MinUsefulPixels)
+        // Move the whole row right until its left edge clears the column, measured against the current
+        // edge so a row already clear reports zero and never drifts.
+        var targetMinX = columnRect.xMax + (float)LockVariantMetrics.Gap;
+        var delta = targetMinX - minX;
+        if (Math.Abs(delta) < MinUsefulPixels)
             return;
 
-        foreach (var rt in controls)
-            ShiftNode(rt, (float)dx, (float)dy);
+        foreach (var rt in targets)
+            ShiftNode(rt, delta, 0f);
 
         if (DumpNow(root.Pointer))
         {
@@ -143,16 +137,14 @@ internal static class CardLockVariantDock
             AndroidPatchHost.ReportProbeError(
                 "lock_variant_dock",
                 new System.InvalidOperationException(
-                    "bounds="
-                        + DescribeBounds(bounds.Value)
+                    "minX="
+                        + minX.ToString("0", CultureInfo.InvariantCulture)
                         + " column="
                         + Describe(columnRect)
                         + " shift="
-                        + dx.ToString("0.#", CultureInfo.InvariantCulture)
-                        + ","
-                        + dy.ToString("0.#", CultureInfo.InvariantCulture)
-                        + " controls="
-                        + controls.Count.ToString(CultureInfo.InvariantCulture)
+                        + delta.ToString("0.#", CultureInfo.InvariantCulture)
+                        + ",0 targets="
+                        + targets.Count.ToString(CultureInfo.InvariantCulture)
                         + " icons="
                         + IconRects().Count.ToString(CultureInfo.InvariantCulture)
                         + " path="
@@ -162,31 +154,17 @@ internal static class CardLockVariantDock
         }
     }
 
-    /// <summary>
-    /// The concrete picker controls under the panel root: buttons, dropdowns and other Selectables.
-    /// These are what the player taps, so these are what have to move.
-    /// </summary>
-    private static List<RectTransform> CollectControls(RectTransform root)
+    /// <summary>Finds the first descendant with the given name and adds it to the list.</summary>
+    private static void AddNamed(RectTransform root, string name, List<RectTransform> into)
     {
-        var result = new List<RectTransform>(8);
-        try
+        foreach (var node in root.GetComponentsInChildren<RectTransform>(true))
         {
-            var selectables = root.GetComponentsInChildren<Selectable>(true);
-            foreach (var selectable in selectables)
+            if (node != null && node.name == name)
             {
-                if (selectable == null || !selectable.gameObject.activeInHierarchy)
-                    continue;
-                var rt = selectable.GetComponent<RectTransform>();
-                if (rt == null)
-                    continue;
-                result.Add(rt);
+                into.Add(node);
+                return;
             }
         }
-        catch (System.Exception)
-        {
-            // No controls this frame: the list stays empty and the caller reports it once.
-        }
-        return result;
     }
 
     /// <summary>
@@ -278,25 +256,6 @@ internal static class CardLockVariantDock
         }
         return state;
     }
-
-    private static MetricsRect Union(MetricsRect a, MetricsRect b) =>
-        new(
-            Math.Min(a.MinX, b.MinX),
-            Math.Min(a.MinY, b.MinY),
-            Math.Max(a.MaxX, b.MaxX),
-            Math.Max(a.MaxY, b.MaxY)
-        );
-
-    private static string DescribeBounds(MetricsRect rect) =>
-        "("
-        + rect.MinX.ToString("0", CultureInfo.InvariantCulture)
-        + ","
-        + rect.MinY.ToString("0", CultureInfo.InvariantCulture)
-        + " "
-        + rect.Width.ToString("0", CultureInfo.InvariantCulture)
-        + "x"
-        + rect.Height.ToString("0", CultureInfo.InvariantCulture)
-        + ")";
 
     /// <summary>
     /// True while a detail column is drawn on the left half of the screen. Measured, not read from the
