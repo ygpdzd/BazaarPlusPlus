@@ -103,6 +103,69 @@ internal sealed class AndroidUpgradePreviewValueProjection
         return true;
     }
 
+    // BuildPreviewCard owns the output. Never write through a shared attribute dictionary.
+    internal static bool ProjectLocked(CardTooltipData data, Card preview)
+    {
+        var source = data.CardInstance?.TryCast<ItemCard>();
+        var card = preview?.TryCast<ItemCard>();
+        var template = data.CardTemplate?.TryCast<TCardItem>();
+        if (
+            source == null
+            || card == null
+            || source.Pointer == card.Pointer
+            || template == null
+            || source.TemplateId != card.TemplateId
+        )
+            return false;
+        var live = Read(source.Attributes);
+        var values = Read(card.Attributes);
+        var original = card.Attributes;
+        var run = Data.Run?.TryCast<IRun>();
+        var projection = new AndroidUpgradePreviewValueProjection(
+            source,
+            card,
+            data.CardTemplate!,
+            run
+        );
+        var bases = new HashSet<ECardAttributeType>();
+        foreach (var key in values.Keys.ToArray())
+        {
+            if (
+                !live.TryGetValue(key, out var current)
+                || BaseValue(template, key, source.Tier) is not int from
+                || !LockedPreviewAttribute.TryProject(
+                    current,
+                    from,
+                    BaseValue(template, key, card.Tier),
+                    values[key],
+                    out var projected
+                )
+            )
+                continue;
+            bases.Add(key);
+            values[key] = projected;
+        }
+        if (bases.Count == 0)
+            return false;
+        try
+        {
+            projection.ApplyRuntimeMultipliers(template, live, values, run, bases);
+            var native = Read(original);
+            if (!bases.Any(key => values[key] != native[key]))
+            {
+                card.Attributes = original;
+                return false;
+            }
+            card.Attributes = Write(values);
+            return true;
+        }
+        catch
+        {
+            card.Attributes = original;
+            throw;
+        }
+    }
+
     public bool TryResolve(ITooltipToken token, out float value)
     {
         value = default;
@@ -165,7 +228,8 @@ internal sealed class AndroidUpgradePreviewValueProjection
         TCardItem template,
         Dictionary<ECardAttributeType, int> sourceAttributes,
         Dictionary<ECardAttributeType, int> attributes,
-        IRun? run
+        IRun? run,
+        HashSet<ECardAttributeType>? eligible = null
     )
     {
         Dictionary<ECardAttributeType, UpgradePreviewMultipliers> auraMultipliers;
@@ -182,6 +246,8 @@ internal sealed class AndroidUpgradePreviewValueProjection
 
         foreach (var attribute in attributes.Keys.ToArray())
         {
+            if (eligible != null && !eligible.Contains(attribute))
+                continue;
             var currentBase = BaseValue(template, attribute, _source.Tier);
             var nextBase = BaseValue(template, attribute, _card.Tier);
             if (!nextBase.HasValue)
