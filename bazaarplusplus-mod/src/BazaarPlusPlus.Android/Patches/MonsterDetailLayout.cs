@@ -114,9 +114,9 @@ internal static class MonsterDetailLayout
                 "monster_restore",
                 new System.InvalidOperationException(
                     "restoreCount="
-                    + _restoreCount.ToString(CultureInfo.InvariantCulture)
-                    + " t="
-                    + now.ToString("0.0", CultureInfo.InvariantCulture)
+                        + _restoreCount.ToString(CultureInfo.InvariantCulture)
+                        + " t="
+                        + now.ToString("0.0", CultureInfo.InvariantCulture)
                 )
             );
         }
@@ -388,7 +388,11 @@ internal static class MonsterDetailLayout
         try
         {
             var carpet = board._carpetImage;
-            if (carpet != null && carpet.rectTransform != null && carpet.rectTransform.parent != null)
+            if (
+                carpet != null
+                && carpet.rectTransform != null
+                && carpet.rectTransform.parent != null
+            )
             {
                 var parent = carpet.rectTransform.parent.TryCast<RectTransform>();
                 if (parent != null)
@@ -598,7 +602,9 @@ internal static class MonsterDetailLayout
                             .Append(':')
                             .Append(Describe(r))
                             .Append("s=")
-                            .Append(socket.localScale.x.ToString("0.##", CultureInfo.InvariantCulture));
+                            .Append(
+                                socket.localScale.x.ToString("0.##", CultureInfo.InvariantCulture)
+                            );
                     else
                         text.Append(' ').Append(i).Append(":norect");
                 }
