@@ -44,9 +44,21 @@ internal static class TooltipPositionPatch
     private const int MaxOverflowDepth = 8;
     private const int MaxInsetFixups = 12;
 
+    // How long the column keeps the game's own edge after a long press ends. The release does not
+    // hide the panel in the same frame -- the game fades it out where it stands -- and the finger is
+    // still reported at its last position, so a plain auto pass would rediscover a side and slide a
+    // vanishing panel across the screen. It is a real-time bound, not a latch: it expires on its own
+    // and every longer-lived state is read from the game.
+    private const float ReleaseHoldSeconds = 0.35f;
+
+    // How far outside the column's own rect a press still counts as being on the panel, in screen
+    // pixels. The frame, the shadow and the padding around the scrolled content all draw beyond it.
+    private const float ColumnSlackPixels = 14f;
+
     private static long _dockMoves;
     private static long _checkedFrames;
     private static int _errorReports;
+    private static int _decisionReports;
 
     // The preset is cached: ISetting<T>.Value takes the store lock on every read, so reading it per
     // frame (and again per native placement) would put the config lock on the frame path. The cache
@@ -77,6 +89,10 @@ internal static class TooltipPositionPatch
     /// <summary>How many times the column was actually mirrored. Exposed through the probe summary.</summary>
     public static long DockMoves => System.Threading.Interlocked.Read(ref _dockMoves);
 
+    // Bounded so a hover test that runs every frame cannot flood the log; the first few answers are
+    // enough to tell "the game asked and we corrected it" from "the game never asked".
+    private static int _hoverLogged;
+
     /// <summary>
     /// How many frames ran a full check. Against the frame count this is the real cost of the
     /// safety net: it should stay near four per second once a panel has settled.
@@ -105,6 +121,50 @@ internal static class TooltipPositionPatch
             // A column destroyed between frames is not docked any more.
         }
         return false;
+    }
+
+    /// <summary>
+    /// Whether the pointer is on a mirrored column, or null when this column is not mirrored and the
+    /// game's own answer therefore still holds.
+    /// </summary>
+    /// <remarks>
+    /// The column is moved after the game placed it, so the game's hover test -- the one that decides
+    /// whether a press starts a drag on the panel or dismisses it -- answers for the edge the game
+    /// chose, not for where the panel is. On a mirrored column that answer is wrong, and the wrong
+    /// "no" is the one the player feels: pressing the panel to scroll it closes the panel instead.
+    /// Answering from the live rect is the only measurement that agrees with what is on screen.
+    /// </remarks>
+    internal static bool? PointerOverDockedColumn(IntPtr controllerPointer)
+    {
+        try
+        {
+            if (controllerPointer == IntPtr.Zero)
+                return null;
+            if (
+                !_docks.TryGetValue(controllerPointer, out var dock)
+                || !dock.Left
+                || !dock.LiveKnown
+            )
+                return null;
+            if (!TryPress(out var pointer))
+                return null;
+            var inside = HitsColumn(dock.LiveRect, pointer);
+            if (inside && System.Threading.Interlocked.Increment(ref _hoverLogged) <= 8)
+                AndroidPatchHost.ReportProbeError(
+                    "tooltip_dock_hover",
+                    new System.InvalidOperationException(
+                        $"pointer={pointer.x:F0},{pointer.y:F0} "
+                            + $"column={dock.LiveRect.x:F0},{dock.LiveRect.y:F0}"
+                            + $",{dock.LiveRect.width:F0}x{dock.LiveRect.height:F0}"
+                    )
+                );
+            return inside;
+        }
+        catch (System.Exception)
+        {
+            // A column torn down mid-frame has no rect to answer with; keep the game's answer.
+            return null;
+        }
     }
 
     private sealed class Dock
@@ -137,6 +197,16 @@ internal static class TooltipPositionPatch
         public bool Left;
         public bool Dumped;
         public bool SolveLogged;
+
+        /// <summary>Where this column actually was on screen on the last pass, in screen pixels.</summary>
+        public Rect LiveRect;
+        public bool LiveKnown;
+
+        /// <summary>Unscaled time until which this column keeps the game's own edge after a hold.</summary>
+        public float KeepRightUntil;
+
+        /// <summary>The last decision this column reported, so a repeating stage is logged once.</summary>
+        public string Decision = "";
     }
 
     // The postfix declares only __instance so it stays valid for every PositionTooltip overload.
@@ -350,7 +420,218 @@ internal static class TooltipPositionPatch
         );
     }
 
-    private static void ApplyCore(CardTooltipController? controller, Transform? anchor, bool nativePlacement)
+    /// <summary>
+    /// Records the inputs of a placement that was left on the right edge. The stage names alone say
+    /// which branch stopped the move; these numbers say whether the branch was right to stop it, which
+    /// is the difference between a stale anchor and a panel the player can see. Capped, because this
+    /// runs on every pass a panel stays open.
+    /// </summary>
+    private static void Decision(
+        Dock dock,
+        string stage,
+        Rect column,
+        bool anchorKnown,
+        Rect anchor,
+        bool inspecting,
+        bool pressKnown,
+        Vector2 press,
+        bool cardKnown = false,
+        bool locked = false
+    )
+    {
+        // Reported on change, not once per stage: one card that opens on the right and then docks
+        // left is two decisions, and only the sequence tells them apart. A stage that repeats every
+        // frame says nothing new. The key is per column, so the primary and the secondary column each
+        // keep their own last decision instead of overwriting each other.
+        if (dock.Decision == stage)
+            return;
+        dock.Decision = stage;
+        if (System.Threading.Interlocked.Increment(ref _decisionReports) > 48)
+            return;
+        AndroidPatchHost.ReportProbeError(
+            "tooltip_dock_decision",
+            new System.InvalidOperationException(
+                $"stage={stage} preset={_preset} screen={Screen.width}x{Screen.height} "
+                    + $"column={column.x:F0},{column.y:F0},{column.width:F0}x{column.height:F0} "
+                    + $"anchorKnown={(anchorKnown ? 1 : 0)} "
+                    + $"anchor={anchor.x:F0},{anchor.y:F0},{anchor.width:F0}x{anchor.height:F0} "
+                    + $"anchorCenter={anchor.center.x:F0} card={(cardKnown ? 1 : 0)} "
+                    + $"inspecting={(inspecting ? 1 : 0)} "
+                    + $"locked={(locked ? 1 : 0)} "
+                    + $"pressKnown={(pressKnown ? 1 : 0)} press={press.x:F0},{press.y:F0}"
+            )
+        );
+    }
+
+    /// <summary>
+    /// Where the player's finger is, in screen pixels -- the stand-in anchor for every placement
+    /// the game does not hand a card to.
+    /// </summary>
+    /// <remarks>
+    /// <c>PositionTooltip</c> passes the tapped card, but the card-to-card transition and
+    /// <c>LatePositionAdjust</c> reuse the column without one, and the remembered card expires three
+    /// seconds after the last placement. With no anchor at all, the auto preset could only ever keep
+    /// the panel on the right, which is what "auto never switches" looks like to the player. The
+    /// finger is already on the card they pressed and stays there while they read, so it answers the
+    /// same question -- does the panel cover what the player is pointing at -- without the game's help.
+    /// </remarks>
+    private static bool TryPress(out Vector2 position)
+    {
+        position = default;
+        try
+        {
+            var pointer = UnityEngine.InputSystem.Pointer.current;
+            if (pointer == null)
+                return false;
+            var read = pointer.position.ReadValue();
+            // A point outside the screen is a stale or uninitialised device, not a press.
+            if (
+                float.IsNaN(read.x)
+                || float.IsNaN(read.y)
+                || read.x <= 0f
+                || read.x >= Screen.width
+            )
+                return false;
+            position = read;
+            return true;
+        }
+        catch (System.Exception)
+        {
+            // No input device yet (the first frames of a scene load): treat it as no anchor.
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True while a finger is physically down anywhere on the screen.
+    /// </summary>
+    /// <remarks>
+    /// The pointer position alone cannot tell a finger resting on the panel from one that has been
+    /// lifted there: the Input System keeps reporting the last position after a touch ends. That is
+    /// the whole "the panel jumps back to the right after I let go" failure -- the lifted finger is
+    /// still a valid position, so it was still used as the anchor, and a finger on the mirrored
+    /// left edge always answers "the anchor is on the left, keep the column right".
+    /// </remarks>
+    private static bool PressHeld()
+    {
+        try
+        {
+            var pointer = UnityEngine.InputSystem.Pointer.current;
+            if (pointer != null)
+                return pointer.press?.isPressed ?? false;
+            // No generic pointer on this build: fall back to the primary touch itself.
+            var touch = UnityEngine.InputSystem.Touchscreen.current;
+            return touch != null && touch.primaryTouch.press.isPressed;
+        }
+        catch (System.Exception)
+        {
+            // No input device yet, or one that has no primary button: nothing is being pressed.
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True when a screen point counts as being on this column. The live rect is a little too tight
+    /// to be the whole truth: the panel's frame, its shadow and the vertical padding around the
+    /// content all draw past it, and a finger that lands there is still pressing the panel -- the
+    /// difference decides between "starts a scroll drag" and "dismisses the tooltip".
+    /// </summary>
+    private static bool HitsColumn(in Rect rect, Vector2 point) =>
+        point.x >= rect.xMin - ColumnSlackPixels
+        && point.x <= rect.xMax + ColumnSlackPixels
+        && point.y >= rect.yMin - ColumnSlackPixels
+        && point.y <= rect.yMax + ColumnSlackPixels;
+
+    /// <summary>
+    /// True while a press is down on a column that the dock has mirrored.
+    /// </summary>
+    /// <remarks>
+    /// The game hides the tooltip on a primary action it considers outside the panel, and it decides
+    /// that from the edge it placed the column on. A mirrored column is no longer there, so opening a
+    /// scroll or tapping a tag inside it reads as a tap outside and the panel is torn down under the
+    /// finger. This is the same question the hover hook answers, exposed for the hide path, which
+    /// does not ask <c>IsPointerOverTooltip</c> at all.
+    /// </remarks>
+    internal static bool PressOnMirroredColumn()
+    {
+        try
+        {
+            if (!PressHeld() || !TryPress(out var press))
+                return false;
+            foreach (var dock in _docks.Values)
+            {
+                if (dock.Left && dock.LiveKnown && HitsColumn(dock.LiveRect, press))
+                    return true;
+            }
+        }
+        catch (System.Exception)
+        {
+            // A column torn down mid-frame answers for nothing; the game's own hide goes ahead.
+        }
+        return false;
+    }
+
+    private static bool IsLocked(CardTooltipController controller)
+    {
+        try
+        {
+            return controller.isLocked;
+        }
+        catch (System.Exception)
+        {
+            // A controller torn down mid-frame has no lock state to read.
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The screen rectangle of the card the panel describes, read from the card's own view.
+    /// </summary>
+    /// <remarks>
+    /// This is the only anchor that keeps up with the game. A long press lifts the card out of the
+    /// hand and parks it in the left inspect slot, while the transform handed to
+    /// <c>PositionTooltip</c> and the finger still resting on the hand both keep pointing at the
+    /// hand. Reading the live card is what lets the rule answer "which side is the card on now"
+    /// instead of "which side was it on", and the stale answer is how a mirrored column ended up on
+    /// top of the card the player had just picked up.
+    /// </remarks>
+    /// <remarks>
+    /// A view that is switched off is not something the player can be reading, and a hidden view
+    /// keeps the rect it was last laid out at. Reporting "no card" lets the game's own anchor and
+    /// then the finger answer instead of a stale rectangle.
+    /// </remarks>
+    private static bool TryCardRect(
+        CardTooltipController controller,
+        Canvas? canvas,
+        out Rect bounds
+    )
+    {
+        bounds = default;
+        try
+        {
+            var card = controller.CurrentCard;
+            if (card == null)
+                return false;
+            var cardController = Il2CppTheBazaar.Data.CardAndSkillLookup?.GetCardController(card);
+            if (cardController == null || (UnityEngine.Object)cardController == null)
+                return false;
+            var rect = cardController.transform.TryCast<RectTransform>();
+            if (rect == null || !rect.gameObject.activeInHierarchy)
+                return false;
+            return TryScreenRect(rect, canvas, out bounds) && !IsParked(bounds);
+        }
+        catch (System.Exception)
+        {
+            // The card was torn down between this frame's placement and this read.
+            return false;
+        }
+    }
+
+    private static void ApplyCore(
+        CardTooltipController? controller,
+        Transform? anchor,
+        bool nativePlacement
+    )
     {
         if (controller == null)
             return;
@@ -379,36 +660,244 @@ internal static class TooltipPositionPatch
             Probe("no_panel_rect");
             return;
         }
+        // The live rect is the only honest description of where this column is once it is mirrored,
+        // and the game's own "is the pointer on the tooltip" answer is not: the panel is no longer
+        // where the game put it. Kept on every pass so the interaction hooks can answer from it.
+        dock.LiveRect = rect;
+        dock.LiveKnown = true;
 
         if (_preset == TooltipPositionPreset.Right)
         {
+            // Worth naming once: "the panel stayed on the right" is the setting itself here, not a
+            // decision the dock made, and the log has to tell those two apart.
+            Probe("preset_right");
+            Decision(dock, "preset_right", rect, false, default, false, false, default);
             Restore(dock, node);
             return;
         }
-        // A long press raises the card and locks the tooltip so it can be read and interacted with.
-        // The chosen side holds there too (the earlier builds sent the column back to the right for
-        // the duration of the lock); the raised card's own content is moved out from under the
-        // column instead, by MonsterDetailLayout.
+        // The anchor is the parent the game handed to PositionTooltip: normally the tapped card, but
+        // not every screen wires it that way, and the remembered one expires three seconds after the
+        // last placement. So "no anchor" is a missing input, never a verdict -- treating it as
+        // "keep right" used to send a docked panel back to the right edge while it was being read.
+        // The card's own view is the only anchor that keeps up with the game. A long press lifts the
+        // card out of the hand, while the transform the game handed to PositionTooltip and the
+        // finger still resting on the hand both keep pointing at the hand. Reading the live card is
+        // what lets the rule answer "which side is it on now" -- the stale answers are how a mirror
+        // used to land on top of the card that had just been picked up.
+        var cardKnown = TryCardRect(controller, canvas, out var cardRect);
         Rect anchorRect = default;
-        var anchorKnown = anchor != null && TryScreenRect(anchor, canvas, out anchorRect);
-        var overlaps = anchorKnown && rect.Overlaps(anchorRect);
+        var anchorKnown =
+            cardKnown || (anchor != null && TryScreenRect(anchor, canvas, out anchorRect));
+        if (cardKnown)
+            anchorRect = cardRect;
         var anchorCenterX = anchorKnown ? anchorRect.center.x : double.NaN;
-        if (!TouchTooltipPosition.DocksLeft(_preset, anchorCenterX, Screen.width, overlaps))
-        {
-            Probe("preset_keeps_right");
-            Restore(dock, node);
-            return;
-        }
+        var inspecting = AndroidNativeHud.IsInspectingCard;
+        // Whether the tooltip is held open by a long press. Unlike every other input this one is a
+        // rule, not a measurement: a hold moves what the player is reading to the left, so the column
+        // has no side to choose and stays on the game's own right edge.
+        var locked = IsLocked(controller);
+        // A hold, and the fade right after it, both keep the game's edge. The window is extended
+        // while the hold lasts and expires by itself once it is released.
+        if (locked)
+            dock.KeepRightUntil = UnityEngine.Time.unscaledTime + ReleaseHoldSeconds;
+        var holding = locked || UnityEngine.Time.unscaledTime < dock.KeepRightUntil;
+
+        // The finger is the stand-in anchor whenever neither the card nor the game handed one over.
+        // It sits on the card the player pressed, so it answers the same question -- which half is
+        // the player pointing at -- without the game's help.
+        //
+        // Only a finger that is still down can answer it. The Input System keeps reporting the last
+        // position after the touch ends, so a lifted finger kept answering "left half" for every
+        // pass of the rest of the session -- and on a mirrored column that is exactly the answer
+        // that sends the panel back to the right edge. That is what "it will not stay where I put
+        // it, and it will not scroll" looked like: the anchor outlived the gesture.
+        var pressKnown = TryPress(out var press);
+        var pressing = pressKnown && PressHeld();
+        if (!anchorKnown && pressing)
+            anchorCenterX = press.x;
+
         // The game parks the tooltip off-screen both while loading (the lock-mode panel is preloaded
         // around the ~90% point) and as a hide mechanism in play, and the native placement that parks
         // it also lands here. Mirroring a parked panel drags the hidden one into view -- the "card
         // info bar appears at ~90% load" bug. Scene state alone cannot catch it: the preload can land
-        // after the scene already counts as settled. The parked panel is a real detail column only
-        // once a card is being inspected, so gate on that instead; IsInspectingCard also covers the
-        // secondary column, which borrows the primary's card rather than setting its own.
-        if (!AndroidNativeHud.IsInspectingCard)
+        // after the scene already counts as settled, so decide on the position itself.
+        if (IsParked(rect))
+        {
+            Probe("parked");
+            Decision(
+                dock,
+                "parked",
+                rect,
+                anchorKnown,
+                anchorRect,
+                inspecting,
+                pressKnown,
+                press,
+                cardKnown,
+                locked
+            );
+            dock.Left = false;
+            return;
+        }
+
+        // A long press is a different screen, not a different side of the same screen: the game lifts
+        // the card out of the hand into the left inspect slot, and the encounter and shop screens do
+        // the same to the monsters and options being compared. The left half is then occupied by
+        // what the player is reading, so the column belongs on the game's own right edge for as long
+        // as the hold lasts -- nothing to measure, nothing to mirror.
+        //
+        // Read live every pass, never cached. An earlier build stored this as a flag that only the
+        // next native placement could clear, so one unreadable frame early in a press pinned the
+        // column right for the rest of the hold and, because the pin sat ahead of the rule, kept auto
+        // from running again at all. The hold ends the moment isLocked goes false, and the very next
+        // pass is an ordinary one.
+        //
+        // This outranks every preset, "always left" included. A preset says where the column lives;
+        // it is not a promise to cover the card the player is holding up, and the hold is the one
+        // case where those two disagree. So a left column comes back for the length of the press and
+        // returns to the left as soon as it is released.
+        if (holding)
+        {
+            var holdStage = locked ? "long_press_keeps_right" : "hold_fade_keeps_right";
+            Probe(holdStage);
+            Decision(
+                dock,
+                holdStage,
+                rect,
+                anchorKnown,
+                anchorRect,
+                inspecting,
+                pressKnown,
+                press,
+                cardKnown,
+                locked
+            );
+            // Restore also undoes a mirror left over from the tap that started the hold: the game's
+            // edge is where this column lives now, and the close animation afterwards has nothing
+            // to slide back to.
+            Restore(dock, node);
+            return;
+        }
+
+        // A press that lands on the column is the player *using* the panel -- starting a scroll drag,
+        // or tapping a tag or a keyword inside it -- and not a new anchor to decide from. Deciding
+        // from that finger is what made a docked column fly back to the right the moment it was
+        // touched: the finger is on the left half, every tooltip that is not a hand card has no card
+        // anchor, so the finger is the anchor, and the rule reads "the card is not on the left half"
+        // and writes the native edge back mid-drag. On screen the panel leaves from under the finger,
+        // which reads as "it vanishes as soon as I touch it", and the gesture is left with nothing to
+        // scroll because the game no longer has a panel under the pointer at all.
+        // The same holds while a docked column is being dragged anywhere: a gesture that started on
+        // the panel is still about the panel when the finger moves a little past its edge, and
+        // re-deciding mid-drag puts the column back under the finger's start.
+        // Only a column that is already mirrored needs protecting. On the game's own edge the guard
+        // would be wrong: the panel opens *under* the finger when the tapped card sits below it, and a
+        // guard there would keep auto from ever mirroring that card.
+        //
+        // A finger that is still down is enough on its own, without asking whether it is inside the
+        // rect: a drag that started inside the panel ends up outside it by the time the player has
+        // scrolled a line, and re-deciding then is what stops the scroll dead half way.
+        //
+        // The column is pinned rather than merely left alone, because a native placement can land in
+        // the middle of the gesture and put the node back on the game's edge; the frame after that
+        // would have no mirror left to protect. Writing home + offset is idempotent, so the frames
+        // that did not move cost a single assignment.
+        if (dock.Left && (pressing || (pressKnown && HitsColumn(rect, press))))
+        {
+            Probe("pointer_on_column");
+            Decision(
+                dock,
+                "pointer_on_column",
+                rect,
+                anchorKnown,
+                anchorRect,
+                inspecting,
+                pressKnown,
+                press,
+                cardKnown,
+                locked
+            );
+            if (nativePlacement)
+            {
+                // The game has just placed the column, possibly for a different card or because its
+                // content grew. Mirror that placement the same way an ordinary pass would: the side
+                // is what the press is holding, and the position still has to follow the panel.
+                DockLeft(dock, node, canvas, true);
+                return;
+            }
+            if (dock.Solved)
+                node.localPosition = dock.Home + dock.Offset;
+            return;
+        }
+
+        if (!anchorKnown && !pressKnown && _preset == TooltipPositionPreset.Auto)
+        {
+            // Nothing to measure from: neither the card nor the finger. Keep the side the panel is
+            // visibly showing instead of writing the native right edge back under the player's eyes;
+            // a rect that is no longer on the left was put there by something else, and restoring is
+            // then a no-op anyway.
+            if (dock.Left && rect.center.x < Screen.width * 0.5f)
+                return;
+            Probe("no_anchor");
+            Decision(
+                dock,
+                "no_anchor",
+                rect,
+                false,
+                anchorRect,
+                inspecting,
+                false,
+                press,
+                false,
+                locked
+            );
+            Restore(dock, node);
+            return;
+        }
+
+        if (!TouchTooltipPosition.DocksLeft(_preset, anchorCenterX, Screen.width))
+        {
+            // The press really is on the left half and the panel does not cover it: the game's own
+            // side is the answer. Reported anyway, because "it stayed right when it should have moved"
+            // and "it was never supposed to move" print the same thing on screen and only the numbers
+            // tell them apart.
+            Probe("preset_keeps_right");
+            Decision(
+                dock,
+                "keeps_right",
+                rect,
+                anchorKnown,
+                anchorRect,
+                inspecting,
+                pressKnown,
+                press,
+                cardKnown,
+                locked
+            );
+            Restore(dock, node);
+            return;
+        }
+
+        // Not every tooltip is a card: encounter options, skills and relics show their own data, so
+        // CurrentCard stays null and the loading gate below would keep a panel the player is reading
+        // on the right edge even though the tapped option sits on the right half. A known anchor --
+        // the card, or the finger that pressed it -- is enough evidence that this is a real, on-screen
+        // panel: the parked case was handled above.
+        if (!inspecting && !anchorKnown && !pressKnown)
         {
             Probe("not_inspecting");
+            Decision(
+                dock,
+                "not_inspecting",
+                rect,
+                false,
+                anchorRect,
+                false,
+                false,
+                press,
+                false,
+                locked
+            );
             // Closing: the game re-places the column back on its native (right) edge and fades it
             // out. Once this column was mirrored, writing that right edge back is exactly the
             // "flashes to the right, then disappears" the player sees. Keep the solved left
@@ -426,6 +915,19 @@ internal static class TooltipPositionPatch
             return;
         }
         DockLeft(dock, node, canvas, nativePlacement);
+        if (dock.Left)
+            Decision(
+                dock,
+                "docked_left",
+                rect,
+                anchorKnown,
+                anchorRect,
+                inspecting,
+                pressKnown,
+                press,
+                cardKnown,
+                locked
+            );
     }
 
     /// <summary>
@@ -478,9 +980,11 @@ internal static class TooltipPositionPatch
         if (homeRect.center.x <= Screen.width * 0.5f)
         {
             dock.Left = true;
+            dock.LiveRect = homeRect;
             return;
         }
-        var targetDx = (float)TouchTooltipPosition.MirrorDelta(Screen.width, homeRect.xMin, homeRect.xMax);
+        var targetDx = (float)
+            TouchTooltipPosition.MirrorDelta(Screen.width, homeRect.xMin, homeRect.xMax);
         if (Mathf.Abs(targetDx) < 1f)
         {
             Probe("no_mirror");
@@ -507,6 +1011,11 @@ internal static class TooltipPositionPatch
         System.Threading.Interlocked.Increment(ref _dockMoves);
         RefineInset(dock, node, canvas, targetDx);
         Verify(dock, node, canvas, homeRect, targetDx);
+        // The rect this pass started from was the native one: the column had not been mirrored yet.
+        // Leaving that stale value behind means the very first press on a freshly mirrored panel is
+        // measured against the edge the game chose, which is the edge the panel is no longer on.
+        if (TryScreenRect(node, canvas, out var mirrored))
+            dock.LiveRect = mirrored;
     }
 
     /// <summary>
@@ -530,12 +1039,13 @@ internal static class TooltipPositionPatch
         if (overflow <= 1.5f)
             return;
 
-        var wanted = (float)TouchTooltipPosition.DockInsetPixels(
-            dock.Inset + overflow + InsetPadding,
-            Screen.width,
-            MinLeftMarginFraction,
-            MaxInsetFraction
-        );
+        var wanted = (float)
+            TouchTooltipPosition.DockInsetPixels(
+                dock.Inset + overflow + InsetPadding,
+                Screen.width,
+                MinLeftMarginFraction,
+                MaxInsetFraction
+            );
         if (wanted <= dock.Inset + 0.5f)
         {
             // Already at the ceiling: further passes would only burn frames.
@@ -552,6 +1062,13 @@ internal static class TooltipPositionPatch
         dock.Inset = wanted;
         dock.Fixups++;
     }
+
+    /// <summary>
+    /// True when the column sits entirely outside the screen. The game parks it just past the right
+    /// edge while loading and uses the same trick to hide it in play, so a parked column is not a
+    /// panel the player can see: it must never be mirrored into view.
+    /// </summary>
+    private static bool IsParked(in Rect rect) => rect.xMin >= Screen.width - 2f || rect.xMax <= 2f;
 
     /// <summary>Puts a mirrored column back where the game had it.</summary>
     private static void Restore(Dock dock, RectTransform node)
@@ -604,7 +1121,12 @@ internal static class TooltipPositionPatch
     /// <summary>
     /// Writes the column to a local position and reads back where it ended up on screen.
     /// </summary>
-    private static bool Measure(RectTransform node, Canvas? canvas, Vector3 localPosition, out Rect rect)
+    private static bool Measure(
+        RectTransform node,
+        Canvas? canvas,
+        Vector3 localPosition,
+        out Rect rect
+    )
     {
         rect = default;
         try
@@ -643,7 +1165,13 @@ internal static class TooltipPositionPatch
             var probeBX = up.center.x - homeRect.center.x;
             var probeBY = up.center.y - homeRect.center.y;
 
-            var (a, b) = TouchTooltipPosition.SolveProbes(probeAX, probeAY, probeBX, probeBY, targetDx);
+            var (a, b) = TouchTooltipPosition.SolveProbes(
+                probeAX,
+                probeAY,
+                probeBX,
+                probeBY,
+                targetDx
+            );
             var offset = new Vector3((float)(a * step), (float)(b * step), 0f);
             if (!float.IsFinite(offset.x) || !float.IsFinite(offset.y))
                 return false;
@@ -666,12 +1194,13 @@ internal static class TooltipPositionPatch
             if (Measure(node, canvas, dock.Home + offset, out var mirrored))
             {
                 var overflow = OverflowLeftPixels(node, canvas, mirrored);
-                var inset = (float)TouchTooltipPosition.DockInsetPixels(
-                    overflow + InsetPadding,
-                    Screen.width,
-                    MinLeftMarginFraction,
-                    MaxInsetFraction
-                );
+                var inset = (float)
+                    TouchTooltipPosition.DockInsetPixels(
+                        overflow + InsetPadding,
+                        Screen.width,
+                        MinLeftMarginFraction,
+                        MaxInsetFraction
+                    );
                 if (inset > 0.5f && OffsetFor(dock, targetDx + inset, out var pushed))
                 {
                     // Measure the pushed column once, so a ring that reports late still leaves a
@@ -723,7 +1252,10 @@ internal static class TooltipPositionPatch
             // still lose off screen is bounded by the mask's own left edge -- not by the column's.
             // The subtree is therefore still walked, with that edge folded into the measurement;
             // skipping it outright is how a ring that lives inside a viewport stops being counted.
-            if (depth > 0 && (node.GetComponent<Mask>() != null || node.GetComponent<RectMask2D>() != null))
+            if (
+                depth > 0
+                && (node.GetComponent<Mask>() != null || node.GetComponent<RectMask2D>() != null)
+            )
             {
                 if (TryScreenRect(node, canvas, out var maskRect) && maskRect.xMin > clipLeft)
                     clipLeft = maskRect.xMin;
@@ -786,7 +1318,13 @@ internal static class TooltipPositionPatch
     /// Reads back the move once per column and re-solves if the measured result missed, so a wrong
     /// offset self-corrects instead of staying wrong for the rest of the run.
     /// </summary>
-    private static void Verify(Dock dock, RectTransform node, Canvas? canvas, Rect homeRect, float targetDx)
+    private static void Verify(
+        Dock dock,
+        RectTransform node,
+        Canvas? canvas,
+        Rect homeRect,
+        float targetDx
+    )
     {
         try
         {
@@ -864,7 +1402,11 @@ internal static class TooltipPositionPatch
     /// narrower than the screen, can be the column root. When nothing qualifies the dock does
     /// nothing at all rather than risk tearing the panel apart.
     /// </remarks>
-    private static RectTransform? Column(CardTooltipController controller, Canvas? canvas, Dock dock)
+    private static RectTransform? Column(
+        CardTooltipController controller,
+        Canvas? canvas,
+        Dock dock
+    )
     {
         var start = controller.rectTransform;
         if (start == null)
@@ -879,7 +1421,13 @@ internal static class TooltipPositionPatch
         // The names the controller itself uses for its outermost layers, when they qualify.
         if (
             controller.HasMobileSecondaryTooltipContainer
-            && IsColumn(controller.MobileSecondaryTooltipContainer, start, canvas, limit, hostPointer)
+            && IsColumn(
+                controller.MobileSecondaryTooltipContainer,
+                start,
+                canvas,
+                limit,
+                hostPointer
+            )
             && controller.MobileSecondaryTooltipContainer!.TryCast<RectTransform>() is { } container
         )
             return Reuse(dock, container);
@@ -960,7 +1508,10 @@ internal static class TooltipPositionPatch
             {
                 if (current.Pointer == hostPointer)
                     return false;
-                if (current.TryCast<RectTransform>() is { } rect && rect.GetComponent<ScrollRect>() != null)
+                if (
+                    current.TryCast<RectTransform>() is { } rect
+                    && rect.GetComponent<ScrollRect>() != null
+                )
                     return true;
                 current = current.parent;
             }
@@ -1006,7 +1557,11 @@ internal static class TooltipPositionPatch
     /// screenshot, so each controller reports its chain once: the name, screen rect and the
     /// components that decide whether it is the background frame or the scroll content.
     /// </summary>
-    private static string Describe(CardTooltipController controller, RectTransform node, Canvas? canvas)
+    private static string Describe(
+        CardTooltipController controller,
+        RectTransform node,
+        Canvas? canvas
+    )
     {
         try
         {
@@ -1045,6 +1600,7 @@ internal static class TooltipPositionPatch
             flags.Append('L');
         return $"{rect.name}[{bounds}]{flags}";
     }
+
     /// <summary>
     /// A layout group recomputes anchoredPosition for its children on every rebuild, which would
     /// overwrite the move one frame later. Excluding the node is only needed when such a group is
@@ -1057,7 +1613,8 @@ internal static class TooltipPositionPatch
             var parent = node.parent;
             if (parent == null || parent.GetComponent<LayoutGroup>() == null)
                 return;
-            var element = node.GetComponent<LayoutElement>() ?? node.gameObject.AddComponent<LayoutElement>();
+            var element =
+                node.GetComponent<LayoutElement>() ?? node.gameObject.AddComponent<LayoutElement>();
             if (!element.ignoreLayout)
                 element.ignoreLayout = true;
         }
@@ -1119,7 +1676,10 @@ internal static class TooltipPositionPatch
             return false;
         if (transform is RectTransform rect)
             return TryScreenRect(rect, canvas, out bounds);
-        var point = RectTransformUtility.WorldToScreenPoint(ScreenCamera(canvas), transform.position);
+        var point = RectTransformUtility.WorldToScreenPoint(
+            ScreenCamera(canvas),
+            transform.position
+        );
         bounds = new Rect(point.x, point.y, 0f, 0f);
         return true;
     }

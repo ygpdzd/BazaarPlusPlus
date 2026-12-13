@@ -54,11 +54,17 @@ internal static unsafe class TooltipDockDetours
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void LateAdjustNative(IntPtr receiver, IntPtr controller, IntPtr method);
 
+    // CardTooltipController.IsPointerOverTooltip() returning bool. The result travels in the low byte
+    // of the return register, so it is read as a byte and never as a four-byte BOOL.
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate byte IsOverTooltipNative(IntPtr controller, IntPtr method);
+
     // Static, so the delegates the native code calls stay alive for the process.
     private static readonly ControllerPositionNative ControllerReplacement = OnControllerPosition;
     private static readonly StrategyPositionNative StrategyReplacement = OnStrategyPosition;
     private static readonly SecondaryNative SecondaryReplacement = OnSecondaryPosition;
     private static readonly LateAdjustNative LateReplacement = OnLatePositionAdjust;
+    private static readonly IsOverTooltipNative IsOverReplacement = OnIsPointerOverTooltip;
 
     private static readonly List<IDetour> Detours = new();
     private static readonly List<string> Installed = new();
@@ -67,6 +73,7 @@ internal static unsafe class TooltipDockDetours
     private static StrategyPositionNative? _strategyPosition;
     private static SecondaryNative? _secondaryPosition;
     private static LateAdjustNative? _lateAdjust;
+    private static IsOverTooltipNative? _isOverTooltip;
 
     // The card that opened the panel. The position hooks receive it, the later hooks do not.
     private static IntPtr _anchor;
@@ -100,9 +107,14 @@ internal static unsafe class TooltipDockDetours
     private static long _positionHits;
     private static long _secondaryHits;
     private static long _lateHits;
+    private static long _pointerHits;
+
+    // Answers this hook replaced with "yes". Zero after pressing a mirrored panel means the game did
+    // not ask this question on that path, so a different test is dismissing the tooltip.
+    private static long _hoverOverrides;
 
     /// <summary>How many placement entry points this build was expected to expose.</summary>
-    private const int ExpectedHooks = 4;
+    private const int ExpectedHooks = 5;
 
     /// <summary>
     /// True when every placement entry point was found and hooked, so the detours are the ones that
@@ -127,6 +139,8 @@ internal static unsafe class TooltipDockDetours
             ("tooltip_dock_position_hits", Interlocked.Read(ref _positionHits)),
             ("tooltip_dock_secondary_hits", Interlocked.Read(ref _secondaryHits)),
             ("tooltip_dock_late_hits", Interlocked.Read(ref _lateHits)),
+            ("tooltip_dock_pointer_hits", Interlocked.Read(ref _pointerHits)),
+            ("tooltip_dock_hover_overrides", Interlocked.Read(ref _hoverOverrides)),
             ("tooltip_dock_moves", TooltipPositionPatch.DockMoves),
             ("tooltip_dock_checked_frames", TooltipPositionPatch.CheckedFrames),
             ("tooltip_dock_anchor_known", _anchor == IntPtr.Zero ? 0 : 1),
@@ -240,6 +254,31 @@ internal static unsafe class TooltipDockDetours
                 Installed.Add("MobileTooltipPositioningStrategy.LatePositionAdjust");
             }
         }
+
+        if (_isOverTooltip == null)
+        {
+            var target = Body(
+                Il2CppClassPointerStore<CardTooltipController>.NativeClassPtr,
+                "IsPointerOverTooltip",
+                0,
+                "CardTooltipController.IsPointerOverTooltip"
+            );
+            if (target != null)
+            {
+                var detour = Il2CppInteropRuntime.Instance.DetourProvider.Create(
+                    target.Value,
+                    IsOverReplacement
+                );
+                detour.Apply();
+                Detours.Add(detour);
+                _isOverTooltip =
+                    detour.GenerateTrampoline<IsOverTooltipNative>()
+                    ?? throw new InvalidOperationException(
+                        "The CardTooltipController.IsPointerOverTooltip detour has no trampoline."
+                    );
+                Installed.Add("CardTooltipController.IsPointerOverTooltip");
+            }
+        }
     }
 
     /// <summary>Resolves a native method body, reporting instead of throwing when it is absent.</summary>
@@ -314,7 +353,14 @@ internal static unsafe class TooltipDockDetours
     {
         try
         {
-            _strategyPosition?.Invoke(receiver, controller, parent, offset, parentInScreenSpace, method);
+            _strategyPosition?.Invoke(
+                receiver,
+                controller,
+                parent,
+                offset,
+                parentInScreenSpace,
+                method
+            );
         }
         catch (Exception exception)
         {
@@ -358,6 +404,38 @@ internal static unsafe class TooltipDockDetours
         }
         Interlocked.Increment(ref _lateHits);
         Dock(controller, Anchor);
+    }
+
+    // The game's hover test is what decides whether a press on the panel starts a drag (scrolling the
+    // detail text) or dismisses it. It answers for the edge the game placed, and a mirrored column is
+    // no longer there, so pressing the panel reads as "outside" and closes it. A true answer is kept
+    // as it is; only the wrong "no" is replaced by the live rect.
+    private static byte OnIsPointerOverTooltip(IntPtr controller, IntPtr method)
+    {
+        byte original = 0;
+        try
+        {
+            original = _isOverTooltip?.Invoke(controller, method) ?? 0;
+        }
+        catch (Exception exception)
+        {
+            AndroidPatchHost.ReportProbeError("tooltip_dock_original", exception);
+        }
+        Interlocked.Increment(ref _pointerHits);
+        if (original != 0)
+            return original;
+        try
+        {
+            if (TooltipPositionPatch.PointerOverDockedColumn(controller) != true)
+                return 0;
+            Interlocked.Increment(ref _hoverOverrides);
+            return 1;
+        }
+        catch (Exception exception)
+        {
+            AndroidPatchHost.ReportProbeError("tooltip_dock_pointer", exception);
+            return 0;
+        }
     }
 
     private static void Remember(IntPtr parent)

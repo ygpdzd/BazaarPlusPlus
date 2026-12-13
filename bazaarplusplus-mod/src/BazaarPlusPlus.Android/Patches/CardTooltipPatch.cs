@@ -33,10 +33,18 @@ internal static class CardTooltipHidePatch
 {
     // Mobile input dismisses the native tooltip after the BPP button's onClick, even for touches
     // inside its own drawer.
+    //
+    // It also dismisses it while a press is down on a column the dock has mirrored: the game answers
+    // "is this press on the panel" from the edge it placed the column on, and a mirrored column is no
+    // longer there. That reads as a tap outside, tears the panel down under the finger, and leaves
+    // nothing to scroll -- which is the "it will not scroll once it has moved" case.
     [HarmonyPrefix]
     private static bool Prefix() =>
         Il2CppTheBazaar.Data.IsInCombat
-        || AndroidPatchHost.Features?.PreviewSwitches?.ContainsPointer() != true;
+        || (
+            AndroidPatchHost.Features?.PreviewSwitches?.ContainsPointer() != true
+            && !TooltipPositionPatch.PressOnMirroredColumn()
+        );
 
     [HarmonyPostfix]
     private static void Postfix(TooltipParentComponent __instance)

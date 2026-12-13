@@ -50,17 +50,19 @@ internal static class TouchTooltipPosition
         TooltipPositionPreset.Left,
     };
 
-    private static readonly IReadOnlyDictionary<TooltipPositionPreset, LocalizedTextSet> PresetLabels =
-        new Dictionary<TooltipPositionPreset, LocalizedTextSet>
-        {
-            [TooltipPositionPreset.Auto] = new(
-                "Auto (left when covering)",
-                "智能（挡住就换左侧）",
-                "智能（擋住就換左側）"
-            ),
-            [TooltipPositionPreset.Right] = new("Right (default)", "右侧（默认）", "右側（預設）"),
-            [TooltipPositionPreset.Left] = new("Always left", "始终左侧", "始終左側"),
-        };
+    private static readonly IReadOnlyDictionary<
+        TooltipPositionPreset,
+        LocalizedTextSet
+    > PresetLabels = new Dictionary<TooltipPositionPreset, LocalizedTextSet>
+    {
+        [TooltipPositionPreset.Auto] = new(
+            "Auto (left when covering)",
+            "智能（挡住就换左侧）",
+            "智能（擋住就換左側）"
+        ),
+        [TooltipPositionPreset.Right] = new("Right (default)", "右侧（默认）", "右側（預設）"),
+        [TooltipPositionPreset.Left] = new("Always left", "始终左侧", "始終左側"),
+    };
 
     public static ISetting<TooltipPositionPreset> Bind(IBppSettingsStore store) =>
         (store ?? throw new ArgumentNullException(nameof(store))).Bind(
@@ -94,29 +96,36 @@ internal static class TouchTooltipPosition
     /// <summary>
     /// Decides whether the panel must move to the left edge. Pure so the rule stays testable
     /// without a Unity scene:
-    /// <paramref name="anchorCenterX"/> is the horizontal centre of the tapped card in screen
-    /// pixels, <paramref name="screenWidth"/> the screen width in the same units, and
-    /// <paramref name="overlapsAnchor"/> whether the panel as the game placed it already covers
-    /// the tapped card. A negative or NaN centre means the tapped card could not be located.
+    /// <paramref name="anchorCenterX"/> is the horizontal centre of the card (or of the finger on
+    /// it) the panel describes, in screen pixels, and <paramref name="screenWidth"/> the screen
+    /// width in the same units. A negative or NaN centre means the anchor could not be located.
     /// </summary>
+    /// <remarks>
+    /// The rule is "the panel goes to whichever half the anchor is not in". Overlap deliberately
+    /// does not outrank that: as soon as the game lifts a card into the left inspect slot, a column
+    /// already on the left covers it, and the right answer there is the right edge -- not "stay
+    /// left because we overlap". Reading the anchor's live position is what makes that distinction;
+    /// the overlap term only looked right while the anchor was stale.
+    /// </remarks>
     public static bool DocksLeft(
         TooltipPositionPreset preset,
         double anchorCenterX,
-        double screenWidth,
-        bool overlapsAnchor
+        double screenWidth
     )
     {
-        // An explicit preset always wins; only Auto looks at the tapped card.
+        // An explicit preset always wins; only Auto looks at the anchor.
         if (preset == TooltipPositionPreset.Left)
             return true;
         if (preset != TooltipPositionPreset.Auto)
             return false;
-        if (screenWidth <= 0
+        if (
+            screenWidth <= 0
             || double.IsNaN(anchorCenterX)
             || double.IsInfinity(anchorCenterX)
-            || anchorCenterX < 0)
+            || anchorCenterX < 0
+        )
             return false;
-        return overlapsAnchor || anchorCenterX >= screenWidth * RightHalfFraction;
+        return anchorCenterX >= screenWidth * RightHalfFraction;
     }
 
     /// <summary>
@@ -128,12 +137,14 @@ internal static class TouchTooltipPosition
     /// </summary>
     public static double MirrorDelta(double screenWidth, double rectMinX, double rectMaxX)
     {
-        if (screenWidth <= 0
+        if (
+            screenWidth <= 0
             || double.IsNaN(rectMinX)
             || double.IsNaN(rectMaxX)
             || double.IsInfinity(rectMinX)
             || double.IsInfinity(rectMaxX)
-            || rectMaxX <= rectMinX)
+            || rectMaxX <= rectMinX
+        )
             return 0;
         // Already on the left half: the game placed it there itself.
         if ((rectMinX + rectMaxX) * 0.5 <= screenWidth * 0.5)
@@ -164,7 +175,13 @@ internal static class TouchTooltipPosition
         double targetX
     )
     {
-        if (!Finite(probeAX) || !Finite(probeAY) || !Finite(probeBX) || !Finite(probeBY) || !Finite(targetX))
+        if (
+            !Finite(probeAX)
+            || !Finite(probeAY)
+            || !Finite(probeBX)
+            || !Finite(probeBY)
+            || !Finite(targetX)
+        )
             return (0, 0);
 
         var determinant = probeAX * probeBY - probeBX * probeAY;
@@ -205,7 +222,12 @@ internal static class TouchTooltipPosition
         double maxFraction
     )
     {
-        if (!Finite(overflowPixels) || !Finite(screenWidth) || !Finite(minFraction) || !Finite(maxFraction))
+        if (
+            !Finite(overflowPixels)
+            || !Finite(screenWidth)
+            || !Finite(minFraction)
+            || !Finite(maxFraction)
+        )
             return 0;
         if (screenWidth <= 0)
             return 0;

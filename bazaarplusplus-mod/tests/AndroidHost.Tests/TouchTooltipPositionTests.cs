@@ -13,43 +13,52 @@ public sealed class TouchTooltipPositionTests
     public void Auto_keeps_the_native_right_column_while_the_tap_is_on_the_left_half()
     {
         // Tapped card at 20% / 49% of the width: the right-pinned column is not in the way.
-        Assert.False(Docks(TooltipPositionPreset.Auto, 0.2, overlapsAnchor: false));
-        Assert.False(Docks(TooltipPositionPreset.Auto, 0.49, overlapsAnchor: false));
+        Assert.False(Docks(TooltipPositionPreset.Auto, 0.2));
+        Assert.False(Docks(TooltipPositionPreset.Auto, 0.49));
     }
 
     [Fact]
     public void Auto_mirrors_the_column_once_the_tap_reaches_the_middle_or_the_right_half()
     {
         // Four or more encounter choices fill the width, so the middle column is covered too.
-        Assert.True(Docks(TooltipPositionPreset.Auto, 0.5, overlapsAnchor: false));
-        Assert.True(Docks(TooltipPositionPreset.Auto, 0.62, overlapsAnchor: false));
-        Assert.True(Docks(TooltipPositionPreset.Auto, 0.9, overlapsAnchor: false));
+        Assert.True(Docks(TooltipPositionPreset.Auto, 0.5));
+        Assert.True(Docks(TooltipPositionPreset.Auto, 0.62));
+        Assert.True(Docks(TooltipPositionPreset.Auto, 0.9));
     }
 
     [Fact]
-    public void Auto_mirrors_the_column_when_it_already_covers_the_tapped_card()
+    public void Auto_picks_the_half_the_card_is_not_in()
     {
-        // A narrow panel can sit left of a left-half card and still cover it; overlap wins.
-        Assert.True(Docks(TooltipPositionPreset.Auto, 0.3, overlapsAnchor: true));
+        // The card is the anchor, wherever the game currently draws it: a card on the left half
+        // keeps the native right edge, a card on the right half mirrors the column. Overlap is not
+        // a third state -- a column already on the left that covers a card parked there has to
+        // come back right, so it can never be a reason to stay left.
+        Assert.False(Docks(TooltipPositionPreset.Auto, 0.3));
+        Assert.True(Docks(TooltipPositionPreset.Auto, 0.7));
     }
 
     [Fact]
     public void An_explicit_preset_ignores_where_the_tap_landed()
     {
-        Assert.False(Docks(TooltipPositionPreset.Right, 0.9, overlapsAnchor: true));
-        Assert.False(Docks(TooltipPositionPreset.Right, 0.1, overlapsAnchor: false));
-        Assert.True(Docks(TooltipPositionPreset.Left, 0.1, overlapsAnchor: false));
-        Assert.True(Docks(TooltipPositionPreset.Left, 0.9, overlapsAnchor: true));
+        Assert.False(Docks(TooltipPositionPreset.Right, 0.9));
+        Assert.False(Docks(TooltipPositionPreset.Right, 0.1));
+        Assert.True(Docks(TooltipPositionPreset.Left, 0.1));
+        Assert.True(Docks(TooltipPositionPreset.Left, 0.9));
     }
 
     [Fact]
     public void An_unknown_tap_position_keeps_the_native_column()
     {
         // Without the tapped transform there is no way to tell, so the game default stays.
-        Assert.False(TouchTooltipPosition.DocksLeft(TooltipPositionPreset.Auto, double.NaN, ScreenWidth, false));
-        Assert.False(TouchTooltipPosition.DocksLeft(TooltipPositionPreset.Auto, double.NaN, ScreenWidth, true));
-        Assert.False(TouchTooltipPosition.DocksLeft(TooltipPositionPreset.Right, double.NaN, ScreenWidth, false));
-        Assert.True(TouchTooltipPosition.DocksLeft(TooltipPositionPreset.Left, double.NaN, ScreenWidth, false));
+        Assert.False(
+            TouchTooltipPosition.DocksLeft(TooltipPositionPreset.Auto, double.NaN, ScreenWidth)
+        );
+        Assert.False(
+            TouchTooltipPosition.DocksLeft(TooltipPositionPreset.Right, double.NaN, ScreenWidth)
+        );
+        Assert.True(
+            TouchTooltipPosition.DocksLeft(TooltipPositionPreset.Left, double.NaN, ScreenWidth)
+        );
     }
 
     [Fact]
@@ -57,8 +66,7 @@ public sealed class TouchTooltipPositionTests
     {
         // Before the first layout pass Screen.width is 0; mirroring then would park the column
         // off screen for a frame.
-        Assert.False(TouchTooltipPosition.DocksLeft(TooltipPositionPreset.Auto, 0d, 0d, true));
-        Assert.False(TouchTooltipPosition.DocksLeft(TooltipPositionPreset.Auto, 0d, 0d, false));
+        Assert.False(TouchTooltipPosition.DocksLeft(TooltipPositionPreset.Auto, 0d, 0d));
     }
 
     [Fact]
@@ -68,13 +76,9 @@ public sealed class TouchTooltipPositionTests
 
         Assert.Equal(TooltipPositionPreset.Auto, setting.Value);
         // Auto with a right-side tap mirrors the column, which is the behaviour players asked for.
-        Assert.True(
-            TouchTooltipPosition.DocksLeft(setting.Value, 900d, ScreenWidth, overlapsAnchor: false)
-        );
+        Assert.True(TouchTooltipPosition.DocksLeft(setting.Value, 900d, ScreenWidth));
         // Auto with a left-side tap leaves the native column alone.
-        Assert.False(
-            TouchTooltipPosition.DocksLeft(setting.Value, 120d, ScreenWidth, overlapsAnchor: false)
-        );
+        Assert.False(TouchTooltipPosition.DocksLeft(setting.Value, 120d, ScreenWidth));
     }
 
     [Fact]
@@ -84,24 +88,15 @@ public sealed class TouchTooltipPositionTests
 
         setting.Value = TooltipPositionPreset.Right;
 
-        Assert.False(
-            TouchTooltipPosition.DocksLeft(setting.Value, 900d, ScreenWidth, overlapsAnchor: true)
-        );
+        Assert.False(TouchTooltipPosition.DocksLeft(setting.Value, 900d, ScreenWidth));
 
         setting.Value = TooltipPositionPreset.Left;
 
-        Assert.True(
-            TouchTooltipPosition.DocksLeft(setting.Value, 60d, ScreenWidth, overlapsAnchor: false)
-        );
+        Assert.True(TouchTooltipPosition.DocksLeft(setting.Value, 60d, ScreenWidth));
     }
 
-    private static bool Docks(TooltipPositionPreset preset, double fraction, bool overlapsAnchor) =>
-        TouchTooltipPosition.DocksLeft(
-            preset,
-            fraction * ScreenWidth,
-            ScreenWidth,
-            overlapsAnchor
-        );
+    private static bool Docks(TooltipPositionPreset preset, double fraction) =>
+        TouchTooltipPosition.DocksLeft(preset, fraction * ScreenWidth, ScreenWidth);
 
     [Fact]
     public void MirrorDelta_moves_a_right_edge_column_to_the_same_margin_on_the_left()
@@ -178,10 +173,7 @@ public sealed class TouchTooltipPositionTests
     [Fact]
     public void SolveProbes_refuses_non_finite_measurements()
     {
-        Assert.Equal(
-            (0d, 0d),
-            TouchTooltipPosition.SolveProbes(double.NaN, 0, 0, 100, -300)
-        );
+        Assert.Equal((0d, 0d), TouchTooltipPosition.SolveProbes(double.NaN, 0, 0, 100, -300));
         Assert.Equal(
             (0d, 0d),
             TouchTooltipPosition.SolveProbes(100, 0, 0, 100, double.PositiveInfinity)
@@ -201,23 +193,36 @@ public sealed class TouchTooltipPositionTests
     {
         // Content that has not been laid out yet measures nothing; a flush column is still the one
         // place where that is visible, so a small margin is kept.
-        Assert.Equal(ScreenWidth * 0.02, TouchTooltipPosition.DockInsetPixels(0, ScreenWidth, 0.02, 0.12), 3);
+        Assert.Equal(
+            ScreenWidth * 0.02,
+            TouchTooltipPosition.DockInsetPixels(0, ScreenWidth, 0.02, 0.12),
+            3
+        );
     }
 
     [Fact]
     public void DockInsetPixels_stays_under_the_ceiling()
     {
-        Assert.Equal(ScreenWidth * 0.12, TouchTooltipPosition.DockInsetPixels(4000, ScreenWidth, 0.02, 0.12), 3);
+        Assert.Equal(
+            ScreenWidth * 0.12,
+            TouchTooltipPosition.DockInsetPixels(4000, ScreenWidth, 0.02, 0.12),
+            3
+        );
     }
 
     [Fact]
     public void DockInsetPixels_is_zero_without_a_screen()
     {
         Assert.Equal(0, TouchTooltipPosition.DockInsetPixels(20, 0, 0.02, 0.12), 3);
-        Assert.Equal(0, TouchTooltipPosition.DockInsetPixels(double.NaN, ScreenWidth, 0.02, 0.12), 3);
+        Assert.Equal(
+            0,
+            TouchTooltipPosition.DockInsetPixels(double.NaN, ScreenWidth, 0.02, 0.12),
+            3
+        );
     }
 
-    private sealed class MemoryStore : IBppSettingsStore    {
+    private sealed class MemoryStore : IBppSettingsStore
+    {
         private readonly Dictionary<(string, string), object> _bound = new();
 
         public ISetting<T> Bind<T>(
