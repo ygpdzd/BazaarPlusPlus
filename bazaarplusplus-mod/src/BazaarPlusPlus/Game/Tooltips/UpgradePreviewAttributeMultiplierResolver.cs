@@ -9,6 +9,7 @@ using BazaarGameShared.Domain.Effect.AuraActions;
 using BazaarGameShared.Domain.Prerequisites;
 using BazaarGameShared.Domain.Targeting;
 using BazaarGameShared.Domain.Values;
+using BazaarGameShared.Domain.Values.ReferenceValues;
 
 namespace BazaarPlusPlus.Game.Tooltips;
 
@@ -18,13 +19,21 @@ internal static class UpgradePreviewAttributeMultiplierResolver
     internal static IReadOnlyDictionary<ECardAttributeType, UpgradePreviewMultipliers> Resolve(
         ItemCard source,
         ItemCard projected,
-        ValueContext sourceValueContext
+        ValueContext sourceValueContext,
+        PreviewAttributeDependencies<ECardAttributeType> dependencies
     )
     {
         var multipliers = new Dictionary<ECardAttributeType, UpgradePreviewMultipliers>();
         foreach (var auraSource in EnumerateAuraSources(source, sourceValueContext))
         {
-            Accumulate(source, auraSource, sourceValueContext, projectedValue: false, multipliers);
+            Accumulate(
+                source,
+                auraSource,
+                sourceValueContext,
+                projectedValue: false,
+                multipliers,
+                dependencies
+            );
 
             var projectedAuraSource = ReferenceEquals(auraSource, source) ? projected : auraSource;
             Accumulate(
@@ -32,7 +41,8 @@ internal static class UpgradePreviewAttributeMultiplierResolver
                 projectedAuraSource,
                 sourceValueContext,
                 projectedValue: true,
-                multipliers
+                multipliers,
+                dependencies
             );
         }
 
@@ -44,7 +54,8 @@ internal static class UpgradePreviewAttributeMultiplierResolver
         Card auraSource,
         ValueContext sourceValueContext,
         bool projectedValue,
-        Dictionary<ECardAttributeType, UpgradePreviewMultipliers> multipliers
+        Dictionary<ECardAttributeType, UpgradePreviewMultipliers> multipliers,
+        PreviewAttributeDependencies<ECardAttributeType> dependencies
     )
     {
         foreach (var aura in EnumerateActiveAuras(auraSource))
@@ -54,13 +65,45 @@ internal static class UpgradePreviewAttributeMultiplierResolver
                     is not TAuraActionCardModifyAttribute
                     {
                         AttributeType: var auraAttribute,
-                        Operation: EAttributeModifierOperation.Multiply,
+                        Operation: EAttributeModifierOperation.Multiply
+                            or EAttributeModifierOperation.Add,
                     } action
+                || (
+                    action.Operation == EAttributeModifierOperation.Add
+                    && !ReferenceEquals(target, auraSource)
+                )
                 || !IsActiveOutOfCombat(auraSource, aura, sourceValueContext)
                 || !Targets(target, auraSource, action, sourceValueContext)
             )
                 continue;
 
+            if (action.Operation == EAttributeModifierOperation.Add)
+            {
+                if (
+                    action.Target is not TTargetCardSelf
+                    || action.Value
+                        is not TReferenceValueCardAttribute { Target: TTargetCardSelf } reference
+                )
+                    continue;
+                var modifier = reference.Modifier;
+                if (modifier != null && modifier.Value is not TFixedValue)
+                    continue;
+                var context = new ValueContext(
+                    sourceValueContext.Run,
+                    auraSource,
+                    sourceValueContext.EventContext
+                );
+                dependencies.Add(
+                    reference.AttributeType,
+                    auraAttribute,
+                    projectedValue,
+                    input => modifier == null ? input : modifier.GetModifiedValue(input, context),
+                    modifier?.ModifyMode == EValueModifierMode.Multiply
+                        ? (modifier.Value as TFixedValue)?.Value
+                        : null
+                );
+                continue;
+            }
             var value = ResolveValue(action, auraSource, sourceValueContext);
             var current = multipliers.GetValueOrDefault(
                 auraAttribute,

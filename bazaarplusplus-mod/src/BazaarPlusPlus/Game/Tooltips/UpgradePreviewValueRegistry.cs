@@ -37,6 +37,10 @@ internal static class UpgradePreviewValueRegistry
             && projection.TryResolve(component, out value);
     }
 
+    internal static IReadOnlyList<PercentagePreview<ECardAttributeType>>? Comparisons(
+        CardTooltipData data
+    ) => Projections.TryGetValue(data, out var projection) ? projection.Comparisons : null;
+
     internal static void BeginTooltipRender() => _tooltipRenderDepth++;
 
     internal static void EndTooltipRender()

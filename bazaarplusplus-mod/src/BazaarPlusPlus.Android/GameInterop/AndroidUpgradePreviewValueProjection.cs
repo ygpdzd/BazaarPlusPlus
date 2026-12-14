@@ -12,6 +12,7 @@ using Il2CppBazaarGameShared.Domain.Prerequisites;
 using Il2CppBazaarGameShared.Domain.Runs;
 using Il2CppBazaarGameShared.Domain.Targeting;
 using Il2CppBazaarGameShared.Domain.Values;
+using Il2CppBazaarGameShared.Domain.Values.ReferenceValues;
 using Il2CppTheBazaar;
 using Il2CppTheBazaar.Tooltips;
 
@@ -40,6 +41,8 @@ internal sealed class AndroidUpgradePreviewValueProjection
     public ETier SourceTier => _source.Tier;
 
     public ETier ProjectedTier => _card.Tier;
+
+    public List<PercentagePreview<ECardAttributeType>>? Comparisons { get; private set; }
 
     public Exception? MultiplierFailure { get; private set; }
 
@@ -101,6 +104,71 @@ internal sealed class AndroidUpgradePreviewValueProjection
         projection.ApplyRuntimeMultipliers(itemTemplate, sourceAttributes, attributes, run);
         card.Attributes = Write(attributes);
         return true;
+    }
+
+    // BuildPreviewCard owns the output. Never write through a shared attribute dictionary.
+    internal static bool ProjectLocked(CardTooltipData data, Card preview)
+    {
+        var source = data.CardInstance?.TryCast<ItemCard>();
+        var card = preview?.TryCast<ItemCard>();
+        var template = data.CardTemplate?.TryCast<TCardItem>();
+        if (
+            source == null
+            || card == null
+            || source.Pointer == card.Pointer
+            || template == null
+            || source.TemplateId != card.TemplateId
+        )
+            return false;
+        var live = Read(source.Attributes);
+        var values = Read(card.Attributes);
+        var original = card.Attributes;
+        var run = Data.Run?.TryCast<IRun>();
+        var projection = new AndroidUpgradePreviewValueProjection(
+            source,
+            card,
+            data.CardTemplate!,
+            run
+        );
+        var bases = new HashSet<ECardAttributeType>();
+        var protectedValues = new HashSet<ECardAttributeType>();
+        foreach (var key in values.Keys.ToArray())
+        {
+            if (
+                !live.TryGetValue(key, out var current)
+                || BaseValue(template, key, source.Tier) is not int from
+                || BaseValue(template, key, card.Tier) is not int to
+            )
+                continue;
+            // Native variants copy live values when a tier inherits an attribute. A new
+            // enchantment can still change its multiplier even if the base is unchanged.
+            if (values[key] != to && values[key] != current)
+            {
+                protectedValues.Add(key);
+                continue;
+            }
+            bases.Add(key);
+            values[key] = UpgradePreviewValueMath.ProjectAttribute(current, from, to);
+        }
+        try
+        {
+            projection.ApplyRuntimeMultipliers(template, live, values, run, bases, protectedValues);
+            var native = Read(original);
+            if (
+                !values.Any(pair => !native.TryGetValue(pair.Key, out var old) || pair.Value != old)
+            )
+            {
+                card.Attributes = original;
+                return false;
+            }
+            card.Attributes = Write(values);
+            return true;
+        }
+        catch
+        {
+            card.Attributes = original;
+            throw;
+        }
     }
 
     public bool TryResolve(ITooltipToken token, out float value)
@@ -165,23 +233,28 @@ internal sealed class AndroidUpgradePreviewValueProjection
         TCardItem template,
         Dictionary<ECardAttributeType, int> sourceAttributes,
         Dictionary<ECardAttributeType, int> attributes,
-        IRun? run
+        IRun? run,
+        HashSet<ECardAttributeType>? eligible = null,
+        HashSet<ECardAttributeType>? protectedValues = null
     )
     {
         Dictionary<ECardAttributeType, UpgradePreviewMultipliers> auraMultipliers;
+        var dependencies = new PreviewAttributeDependencies<ECardAttributeType>();
         try
         {
             _card.Attributes = Write(attributes);
-            auraMultipliers = AuraMultipliers.Resolve(_source, _card, run);
+            auraMultipliers = AuraMultipliers.Resolve(_source, _card, run, dependencies);
         }
         catch (Exception exception)
         {
             MultiplierFailure = exception;
-            auraMultipliers = new Dictionary<ECardAttributeType, UpgradePreviewMultipliers>();
+            return;
         }
 
         foreach (var attribute in attributes.Keys.ToArray())
         {
+            if (eligible != null && !eligible.Contains(attribute))
+                continue;
             var currentBase = BaseValue(template, attribute, _source.Tier);
             var nextBase = BaseValue(template, attribute, _card.Tier);
             if (!nextBase.HasValue)
@@ -214,6 +287,8 @@ internal sealed class AndroidUpgradePreviewValueProjection
             )
                 attributes[attribute] = projectedValue;
         }
+        dependencies.Apply(sourceAttributes, attributes, auraMultipliers, protectedValues);
+        Comparisons = dependencies.Comparisons;
     }
 
     private static float CooldownMultiplier(Dictionary<ECardAttributeType, int> attributes) =>
@@ -277,15 +352,30 @@ internal sealed class AndroidUpgradePreviewValueProjection
         public static Dictionary<ECardAttributeType, UpgradePreviewMultipliers> Resolve(
             ItemCard source,
             ItemCard projected,
-            IRun? run
+            IRun? run,
+            PreviewAttributeDependencies<ECardAttributeType> dependencies
         )
         {
             var multipliers = new Dictionary<ECardAttributeType, UpgradePreviewMultipliers>();
             foreach (var auraSource in Sources(source, run))
             {
-                Accumulate(source, auraSource, run, projectedValue: false, multipliers);
+                Accumulate(
+                    source,
+                    auraSource,
+                    run,
+                    projectedValue: false,
+                    multipliers,
+                    dependencies
+                );
                 var projectedSource = auraSource.Pointer == source.Pointer ? projected : auraSource;
-                Accumulate(projected, projectedSource, run, projectedValue: true, multipliers);
+                Accumulate(
+                    projected,
+                    projectedSource,
+                    run,
+                    projectedValue: true,
+                    multipliers,
+                    dependencies
+                );
             }
             return multipliers;
         }
@@ -295,7 +385,8 @@ internal sealed class AndroidUpgradePreviewValueProjection
             Card auraSource,
             IRun? run,
             bool projectedValue,
-            Dictionary<ECardAttributeType, UpgradePreviewMultipliers> multipliers
+            Dictionary<ECardAttributeType, UpgradePreviewMultipliers> multipliers,
+            PreviewAttributeDependencies<ECardAttributeType> dependencies
         )
         {
             foreach (var aura in ActiveAuras(auraSource))
@@ -303,12 +394,42 @@ internal sealed class AndroidUpgradePreviewValueProjection
                 var action = aura.Action?.TryCast<TAuraActionCardModifyAttribute>();
                 if (
                     action == null
-                    || action.Operation != EAttributeModifierOperation.Multiply
+                    || (
+                        action.Operation != EAttributeModifierOperation.Multiply
+                        && (
+                            action.Operation != EAttributeModifierOperation.Add
+                            || auraSource.Pointer != target.Pointer
+                        )
+                    )
                     || !IsActiveOutOfCombat(auraSource, aura, run)
                     || !Targets(target, auraSource, action, run)
                 )
                     continue;
 
+                if (action.Operation == EAttributeModifierOperation.Add)
+                {
+                    var reference = action.Value?.TryCast<TReferenceValueCardAttribute>();
+                    if (
+                        reference?.Target?.TryCast<TTargetCardSelf>() == null
+                        || action.Target?.TryCast<TTargetCardSelf>() == null
+                    )
+                        continue;
+                    var modifier = reference.Modifier;
+                    if (modifier != null && modifier.Value?.TryCast<TFixedValue>() == null)
+                        continue;
+                    var context = new ValueContext(run!, auraSource.TryCast<ICard>());
+                    dependencies.Add(
+                        reference.AttributeType,
+                        action.AttributeType,
+                        projectedValue,
+                        input =>
+                            modifier == null ? input : modifier.GetModifiedValue(input, context),
+                        modifier?.ModifyMode == EValueModifierMode.Multiply
+                            ? modifier.Value.TryCast<TFixedValue>()?.Value
+                            : null
+                    );
+                    continue;
+                }
                 var value = action.Value.GetValue(
                     new ValueContext(run!, auraSource.TryCast<ICard>())
                 );

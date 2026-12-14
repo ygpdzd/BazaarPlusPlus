@@ -16,6 +16,23 @@ internal static class UpgradePreviewTooltipRenderScopePatch
     [HarmonyPrefix]
     private static void Prefix() => UpgradePreviewValueRegistry.BeginTooltipRender();
 
+    [HarmonyPostfix]
+    private static void Postfix(CardTooltipData __instance, TooltipBuilder __0, ref string __result)
+    {
+        if (
+            UpgradePreviewValueRegistry.Comparisons(__instance) is not { } comparisons
+            || Data.TooltipTypography is not { } typography
+        )
+            return;
+        __result = PercentagePreview<ECardAttributeType>.Append(
+            comparisons,
+            __0.Content,
+            __result,
+            (attribute, value) => typography.GetAttributeStringWithIcon(attribute, value).Item1,
+            (output, before, after) => typography.GetFusionString(output, before, after).Item1
+        );
+    }
+
     [HarmonyFinalizer]
     private static void Finalizer() => UpgradePreviewValueRegistry.EndTooltipRender();
 }

@@ -94,6 +94,21 @@ internal static class AndroidUpgradePreviewValues
 
         _renderDifferences = 0;
         rendered = Render(tooltipData, components, typography, lease.Projection);
+        if (lease.Projection.Comparisons is { } comparisons)
+        {
+            var annotated = PercentagePreview<ECardAttributeType>.Append(
+                comparisons,
+                builder!.Content,
+                rendered,
+                (attribute, value) =>
+                    typography.GetAttributeStringWithIcon(attribute, value, true)?.Item1,
+                (output, before, after) =>
+                    typography.GetFusionString(NullableOf(output), before, after, true)?.Item1
+            );
+            if (annotated != rendered)
+                _renderDifferences++;
+            rendered = annotated;
+        }
         var differences = _renderDifferences;
         if (!_comparedFirst || (differences > 0 && !_comparedProjected))
         {

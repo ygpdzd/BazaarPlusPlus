@@ -510,6 +510,161 @@ public sealed class UpgradePreviewValueProjectionTests
         return (card, template, fieryAbility.Id);
     }
 
+    [Theory]
+    [InlineData(false, 18, 3, 34, 4)]
+    [InlineData(true, 36, 5, 68, 8)]
+    public void Self_aura_uses_final_damage_in_both_locked_and_upgrade_previews(
+        bool obsidian,
+        int damage,
+        int burn,
+        int goldDamage,
+        int goldBurn
+    )
+    {
+        var aura = PercentageAura(ECardAttributeType.BurnApplyAmount);
+        var template = MultipliedTemplate() with
+        {
+            StartingTier = ETier.Bronze,
+            Auras = new Dictionary<string, TCardAura> { [aura.Id] = aura },
+        };
+        template.Tiers[ETier.Bronze] = new TCardTier
+        {
+            Attributes = new Dictionary<ECardAttributeType, int>
+            {
+                [ECardAttributeType.DamageAmount] = 8,
+                [ECardAttributeType.BurnApplyAmount] = 0,
+            },
+        };
+        template.Tiers[ETier.Silver].Attributes[ECardAttributeType.DamageAmount] = 16;
+        template.Tiers[ETier.Gold].Attributes[ECardAttributeType.DamageAmount] = 32;
+        foreach (var tier in template.Tiers.Values)
+            tier.AuraIds.Add(aura.Id);
+        var source = new ItemCard
+        {
+            Type = ECardType.Item,
+            Template = template,
+            Tier = ETier.Bronze,
+            Section = EInventorySection.Hand,
+            Attributes = new Dictionary<ECardAttributeType, int>
+            {
+                [ECardAttributeType.DamageAmount] = 10,
+                [ECardAttributeType.BurnApplyAmount] = 2,
+            },
+        };
+        var preview = new ItemCard
+        {
+            Type = ECardType.Item,
+            Template = template,
+            Tier = ETier.Silver,
+            Section = EInventorySection.Hand,
+            Enchantment = obsidian ? EEnchantmentType.Obsidian : null,
+            Attributes = new Dictionary<ECardAttributeType, int>(source.Attributes)
+            {
+                [ECardAttributeType.DamageAmount] = 16,
+            },
+        };
+        var context = new ValueContext(null!, source);
+        Assert.True(
+            UpgradePreviewValueProjection.ProjectLocked(source, preview, template, context)
+        );
+        Assert.True(
+            UpgradePreviewValueProjection.TryCreate(source, template, context, out var silver)
+        );
+        var comparison = Assert.Single(silver.Comparisons!);
+        Assert.Equal(ECardAttributeType.BurnApplyAmount, comparison.Output);
+        Assert.Equal(2, comparison.Current);
+        Assert.Equal(3, comparison.Next);
+        Assert.Equal(0.1f, comparison.Factor);
+        Assert.Equal(damage, preview.Attributes[ECardAttributeType.DamageAmount]);
+        Assert.Equal(burn, preview.Attributes[ECardAttributeType.BurnApplyAmount]);
+        Assert.Equal(10, source.Attributes[ECardAttributeType.DamageAmount]);
+        Assert.Equal(2, source.Attributes[ECardAttributeType.BurnApplyAmount]);
+        Assert.True(
+            UpgradePreviewValueProjection.TryCreate(
+                preview,
+                template,
+                new ValueContext(null!, preview),
+                out var upgrade
+            )
+        );
+        Assert.Equal(goldDamage, upgrade.Card.Attributes[ECardAttributeType.DamageAmount]);
+        Assert.Equal(goldBurn, upgrade.Card.Attributes[ECardAttributeType.BurnApplyAmount]);
+    }
+
+    [Theory]
+    [InlineData(7, 1, 1)]
+    [InlineData(7, 2, 2)]
+    [InlineData(12, 1, 2)]
+    public void Toxic_enchantment_keeps_rounded_totals_in_upgrade_comparisons(
+        int damage,
+        int poison,
+        int expected
+    )
+    {
+        var aura = PercentageAura(ECardAttributeType.PoisonApplyAmount);
+        var template = MultipliedTemplate() with { StartingTier = ETier.Bronze };
+        template.Enchantments![EEnchantmentType.Toxic] = new TEnchantment
+        {
+            Auras = new Dictionary<string, TCardAura> { [aura.Id] = aura },
+        };
+        template.Tiers[ETier.Bronze] = new TCardTier
+        {
+            Attributes = new Dictionary<ECardAttributeType, int>
+            {
+                [ECardAttributeType.DamageAmount] = 5,
+            },
+        };
+        var source = new ItemCard
+        {
+            Type = ECardType.Item,
+            Template = template,
+            Tier = ETier.Bronze,
+            Section = EInventorySection.Hand,
+            Enchantment = EEnchantmentType.Toxic,
+            Attributes = new Dictionary<ECardAttributeType, int>
+            {
+                [ECardAttributeType.DamageAmount] = damage,
+                [ECardAttributeType.PoisonApplyAmount] = poison,
+            },
+        };
+        Assert.True(
+            UpgradePreviewValueProjection.TryCreate(
+                source,
+                template,
+                new ValueContext(null!, source),
+                out var upgrade
+            )
+        );
+        Assert.Equal(damage + 5, upgrade.Card.Attributes[ECardAttributeType.DamageAmount]);
+        var comparison = Assert.Single(upgrade.Comparisons!);
+        Assert.Equal(ECardAttributeType.PoisonApplyAmount, comparison.Output);
+        Assert.Equal(poison, comparison.Current);
+        Assert.Equal(expected, comparison.Next);
+    }
+
+    private static TCardAura PercentageAura(ECardAttributeType output) =>
+        DoubleDamageAura() with
+        {
+            Id = "derived",
+            Action = new TAuraActionCardModifyAttribute
+            {
+                AttributeType = output,
+                Operation = EAttributeModifierOperation.Add,
+                Target = new TTargetCardSelf(),
+                Value = new TReferenceValueCardAttribute
+                {
+                    Target = new TTargetCardSelf(),
+                    AttributeType = ECardAttributeType.DamageAmount,
+                    Modifier = new TValueModifier
+                    {
+                        ModifyMode = EValueModifierMode.Multiply,
+                        Value = new TFixedValue { Value = 0.1f },
+                        ShouldRound = true,
+                    },
+                },
+            },
+        };
+
     private static TCardAura DoubleDamageAura() =>
         new()
         {

@@ -23,6 +23,8 @@ internal sealed class UpgradePreviewValueProjection
         ValueContext = valueContext;
     }
 
+    internal List<PercentagePreview<ECardAttributeType>>? Comparisons { get; private init; }
+
     internal ItemCard Card { get; }
 
     internal ItemCard SourceCard { get; }
@@ -91,14 +93,23 @@ internal sealed class UpgradePreviewValueProjection
             Enchantment = source.Enchantment,
         };
 
-        ApplyRuntimeMultipliers(source, projectedCard, itemTemplate, nextTier, sourceValueContext);
+        var comparisons = ApplyRuntimeMultipliers(
+            source,
+            projectedCard,
+            itemTemplate,
+            nextTier,
+            sourceValueContext
+        );
 
         projection = new UpgradePreviewValueProjection(
             projectedCard,
             source,
             template,
             new ValueContext(sourceValueContext.Run, projectedCard, sourceValueContext.EventContext)
-        );
+        )
+        {
+            Comparisons = comparisons,
+        };
         return true;
     }
 
@@ -155,21 +166,83 @@ internal sealed class UpgradePreviewValueProjection
             out upgradedSeconds
         );
 
-    private static void ApplyRuntimeMultipliers(
+    internal static bool ProjectLocked(
+        ItemCard source,
+        ItemCard preview,
+        TCardItem template,
+        ValueContext context
+    )
+    {
+        if (ReferenceEquals(source, preview) || source.TemplateId != preview.TemplateId)
+            return false;
+        var native = preview.Attributes;
+        var values = new Dictionary<ECardAttributeType, int>(native);
+        var eligible = new HashSet<ECardAttributeType>();
+        var protectedValues = new HashSet<ECardAttributeType>();
+        foreach (var pair in native)
+        {
+            var key = pair.Key;
+            if (
+                !source.Attributes.TryGetValue(key, out var current)
+                || template.GetAttributeBaseValueAtTier(key, source.Tier) is not int from
+                || template.GetAttributeBaseValueAtTier(key, preview.Tier) is not int to
+            )
+                continue;
+            // Native variants copy live values when a tier inherits an attribute. A new
+            // enchantment can still change its multiplier even if the base is unchanged.
+            if (pair.Value != to && pair.Value != current)
+            {
+                protectedValues.Add(key);
+                continue;
+            }
+            eligible.Add(key);
+            values[key] = UpgradePreviewValueMath.ProjectAttribute(current, from, to);
+        }
+        preview.Attributes = values;
+        try
+        {
+            ApplyRuntimeMultipliers(
+                source,
+                preview,
+                template,
+                preview.Tier,
+                context,
+                eligible,
+                protectedValues
+            );
+            if (values.Any(pair => !native.TryGetValue(pair.Key, out var old) || pair.Value != old))
+                return true;
+            preview.Attributes = native;
+            return false;
+        }
+        catch
+        {
+            preview.Attributes = native;
+            throw;
+        }
+    }
+
+    private static List<PercentagePreview<ECardAttributeType>>? ApplyRuntimeMultipliers(
         ItemCard source,
         ItemCard projected,
         TCardItem template,
         ETier nextTier,
-        ValueContext sourceValueContext
+        ValueContext sourceValueContext,
+        HashSet<ECardAttributeType>? eligible = null,
+        HashSet<ECardAttributeType>? protectedValues = null
     )
     {
+        var dependencies = new PreviewAttributeDependencies<ECardAttributeType>();
         var auraMultipliers = UpgradePreviewAttributeMultiplierResolver.Resolve(
             source,
             projected,
-            sourceValueContext
+            sourceValueContext,
+            dependencies
         );
         foreach (var attribute in projected.Attributes.Keys.ToArray())
         {
+            if (eligible != null && !eligible.Contains(attribute))
+                continue;
             var currentBase = template.GetAttributeBaseValueAtTier(attribute, source.Tier);
             var nextBase = template.GetAttributeBaseValueAtTier(attribute, nextTier);
             if (!nextBase.HasValue)
@@ -203,6 +276,13 @@ internal sealed class UpgradePreviewValueProjection
             )
                 projected.Attributes[attribute] = projectedValue;
         }
+        dependencies.Apply(
+            source.Attributes,
+            projected.Attributes,
+            auraMultipliers,
+            protectedValues
+        );
+        return dependencies.Comparisons;
     }
 
     private static float ResolveCooldownMultiplier(ItemCard card) =>
